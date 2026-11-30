@@ -61,6 +61,7 @@ from src.relight_harmonizer import (
     transform_background_frame,
 )
 from src.segmentation import (
+    auto_cut_semantic,
     auto_cut_universal_hybrid,
     clear_vram,
     preview_single_frame_mask,
@@ -463,7 +464,7 @@ class UploadInitReq(BaseModel):
 
 class AutoCutReq(BaseModel):
     frame_idx: int = 0
-    mode: str = "birefnet"  # birefnet | hands_product | chroma
+    mode: str = "semantic"  # semantic (default button) | birefnet | hands_product | chroma
     engine: str = "matanyone2"
     use_pymatting_fg: bool = True
 
@@ -1677,6 +1678,8 @@ def auto_cut(sid: str, req: AutoCutReq):
                 mask = (alpha >= 0.45).astype(np.uint8)
             else:
                 mask = auto_chroma_key_mask(src_bgr)
+        elif req.mode == "semantic":
+            mask, alpha = auto_cut_semantic(src_bgr, max_size=1024)
         elif req.mode in ("hands_product", "universal_hybrid"):
             mask, alpha = auto_cut_universal_hybrid(
                 src_bgr,
@@ -1969,7 +1972,8 @@ def _run_track_job(sess: SessionState, jid: str, req: TrackReq) -> None:
         result = track_with_keyframes(sess.work_dir / "src_frames", stage_dir, keyframes,
             start=req.start, end=req.end, existing=existing, auto_detect_new=req.auto_detect_new,
             sample_step=req.sample_step, progress_cb=lambda progress, message: job.update(progress=progress, message=message),
-            cancel_cb=job["cancel_event"].is_set)
+            cancel_cb=job["cancel_event"].is_set,
+            frame_cb=lambda idx, path: job.update(last_frame=int(idx), last_path=str(path)))
         with sess.lock:
             if job["cancel_event"].is_set():
                 raise TrackingCancelled()
@@ -2036,7 +2040,37 @@ def track_status(sid: str, job_id: str):
         job = sess.track_jobs.get(job_id)
         if job is None:
             raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ theo dõi.")
-        return {k: job.get(k, [] if k in ("flags", "auto_keyframes") else "") for k in ("status", "progress", "message", "flags", "auto_keyframes")} | {"keyframes": _keyframes(sess)}
+        return {k: job.get(k, [] if k in ("flags", "auto_keyframes") else "") for k in ("status", "progress", "message", "flags", "auto_keyframes")} | {"keyframes": _keyframes(sess), "last_frame": job.get("last_frame")}
+
+
+@router.get("/api/session/{sid}/track/{job_id}/live")
+def track_live_frame(sid: str, job_id: str, max_dim: int = Query(720, ge=64, le=2048)):
+    """Overlay of the frame the running track job wrote most recently (watch tracking as it happens)."""
+    sess = STORE.get(sid)
+    with sess.lock:
+        job = sess.track_jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ theo dõi.")
+        idx, mask_path = job.get("last_frame"), job.get("last_path")
+        if idx is None or not 0 <= int(idx) < len(sess.src_frames):
+            raise HTTPException(status_code=404, detail="Chưa có frame nào được track.")
+        src_path = sess.src_frames[int(idx)]
+    src_bgr = _load_bgr(src_path)
+    mask = load_mask(Path(mask_path)) if mask_path and Path(mask_path).is_file() else None
+    if mask is None:  # stage file already moved into tracked_masks when the job finished
+        done_path = sess.work_dir / "tracked_masks" / f"{int(idx):05d}.png"
+        mask = load_mask(done_path) if done_path.is_file() else None
+    src_rgb = cv2.cvtColor(src_bgr, cv2.COLOR_BGR2RGB)
+    out_rgb = legacy_app._render_photoshop_green_selection(src_rgb, mask, None) if mask is not None and np.any(mask > 0) else src_rgb
+    h, w = out_rgb.shape[:2]
+    if max(h, w) > max_dim:
+        s = float(max_dim) / float(max(h, w))
+        out_rgb = cv2.resize(out_rgb, (int(round(w * s)), int(round(h * s))), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", cv2.cvtColor(out_rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 85])
+    if not ok:
+        raise HTTPException(status_code=500, detail="Encode error")
+    return Response(content=buf.tobytes(), media_type="image/jpeg",
+                    headers={"Cache-Control": "no-store", "X-Frame-Index": str(int(idx))})
 
 
 @router.post("/api/session/{sid}/track/{job_id}/cancel")

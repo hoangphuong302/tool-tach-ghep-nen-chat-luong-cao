@@ -652,7 +652,7 @@ def track_with_keyframes(
     existing: Optional[Dict[int, Path]] = None, auto_detect_new=True, sample_step=6,
     rejected_salient: Optional[Dict[int, np.ndarray]] = None,
     progress_cb=None, cancel_cb=None, predictor=None, saliency_fn=None, refine_fn=None,
-    color_pocket_carve=False,
+    color_pocket_carve=False, frame_cb=None,
 ) -> TrackResult:
     """Track between fixed masks, adding persistent salient objects as additional keyframes.
 
@@ -705,6 +705,8 @@ def track_with_keyframes(
         save_mask(mask, path)
         paths[idx] = path
         areas[idx] = np.count_nonzero(mask)
+        if frame_cb is not None:
+            frame_cb(idx, path)
 
     def prepare_prompt(idx):
         if idx not in prompts:

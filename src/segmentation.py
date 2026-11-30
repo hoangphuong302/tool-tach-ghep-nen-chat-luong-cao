@@ -1063,6 +1063,18 @@ def auto_cut_universal_hybrid(
         k55 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (55, 55))
         k13 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
 
+        # Two-model agreement: SAM selects it AND BiRefNet already leans foreground (>=0.15).
+        # Accept without the colour test below, which cannot tell skin from a cream table and
+        # used to drop out-of-focus palms near the frame edge.
+        agreed = ((cand_rec > 0) & (alpha_bi >= 0.15)).astype(np.uint8)
+        n_ag, l_ag, st_ag, _ = cv2.connectedComponentsWithStats(agreed, connectivity=8)
+        for cid in range(1, n_ag):
+            if not 64 <= int(st_ag[cid, cv2.CC_STAT_AREA]) <= max_rec_area:
+                continue
+            comp = l_ag == cid
+            if np.any(comp & touch_bi):
+                recovered[comp] = 1
+
         for cid in range(1, n_rc):
             area = int(st_rc[cid, cv2.CC_STAT_AREA])
             if area < 64 or area > max_rec_area:
@@ -1096,6 +1108,12 @@ def auto_cut_universal_hybrid(
             recovered[comp] = 1
 
         if np.any(recovered > 0):
+            # Seal thin cracks between kept and recovered parts: SAM-foreground pixels that the
+            # accepted foreground closes over within a few pixels belong to the same object.
+            seal_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+            joined = ((mask_bi > 0) | (recovered > 0)).astype(np.uint8)
+            sealed = cv2.morphologyEx(joined, cv2.MORPH_CLOSE, seal_k) > 0
+            recovered |= (sealed & (sam_best > 0) & (box_mask > 0)).astype(np.uint8)
             mask_out = ((mask_bi > 0) | (recovered > 0)).astype(np.uint8)
             mask_out = _fill_mask_holes(mask_out, max_hole_ratio=0.0015, bgr=src_bgr)
             local_a = refine_alpha_edge_controls(
@@ -1122,6 +1140,51 @@ def auto_cut_universal_hybrid(
 
 
 auto_cut_hands_device_hybrid = auto_cut_universal_hybrid
+
+
+def compose_semantic_alpha(mask: np.ndarray, soft_alpha: Optional[np.ndarray]) -> np.ndarray:
+    """Opaque core, clear background, soft alpha only in a thin edge band.
+
+    Salient/matting models return partial alpha (0.4-0.8) across whole objects they are
+    unsure about, e.g. a hand cut by the frame edge; that must not make a solid hand
+    see-through. Only pixels near the semantic edge keep the model's fractional alpha.
+    """
+    m = (mask > 0).astype(np.uint8)
+    h, w = m.shape
+    band = max(2, int(round(0.003 * np.hypot(h, w))))
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * band + 1, 2 * band + 1))
+    core = cv2.erode(m, k) > 0
+    outside = cv2.dilate(m, k) == 0
+    if soft_alpha is None or soft_alpha.shape != m.shape:
+        alpha = m.astype(np.float32)
+    else:
+        alpha = np.clip(soft_alpha.astype(np.float32), 0.0, 1.0)
+        # Inside the semantic mask but near the edge, never drop below a visible floor.
+        alpha = np.where(m > 0, np.maximum(alpha, 0.5), alpha)
+    alpha = np.where(core, 1.0, np.where(outside, 0.0, alpha))
+    return alpha.astype(np.float32)
+
+
+def auto_cut_semantic(
+    src_bgr: np.ndarray,
+    checkpoints_dir: str | Path = DEFAULT_CKPT_DIR,
+    *,
+    max_size: int = 1024,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """One-click cutout: complete hybrid mask + opaque core alpha.
+
+    The BiRefNet + SAM 2.1 hybrid already selects every part (both hands + device) on real
+    clips; what went wrong was its alpha: BiRefNet leaves 0.4-0.8 alpha across whole regions it
+    is unsure about (a hand cut by the frame edge), so a solid hand rendered see-through.
+    Keep the hybrid's mask and make its interior opaque; soft alpha survives only at the edge.
+
+    (Prompting SAM per BiRefNet component was tried and rejected: hands + device form ONE
+    connected component, so the device was dropped and stray laptop keys were picked up.)
+    """
+    mask, alpha = auto_cut_universal_hybrid(
+        src_bgr, checkpoints_dir, max_size=max_size, prefer_best_checkpoint=True,
+    )
+    return mask, compose_semantic_alpha(mask, alpha)
 
 
 def track_video_masks(

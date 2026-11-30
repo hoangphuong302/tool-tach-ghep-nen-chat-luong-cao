@@ -496,11 +496,28 @@
         const job = await apiJson(`/session/${state.sid}/track/${jobId}`);
         state.trackErrors = 0;
         $('trackProgressFill').style.width = `${Math.round((job.progress || 0) * 100)}%`;
-        $('trackMsg').textContent = job.message || job.status;
+        const lf = (job.last_frame === null || job.last_frame === undefined) ? null : Number(job.last_frame);
+        $('trackMsg').textContent = `${job.message || job.status}${lf !== null ? ` · frame ${lf}` : ''}`;
         if (job.status === 'running') {
-          state.trackTimer = setTimeout(tick, 1500);
+          // Live view: show the frame the tracker just finished, with its green mask.
+          if (lf !== null && lf !== state.trackLiveFrame && state.currentStep === 'cut') {
+            state.trackLiveFrame = lf;
+            const live = new Image();
+            const reqId = ++state.cutFrameReqId;
+            live.onload = () => {
+              if (reqId !== state.cutFrameReqId) return;
+              state.cutFrame = lf;
+              state.cutImg = live;
+              $('cutFrameSlider').value = lf;
+              $('cutFrameText').textContent = `${lf} / ${Math.max(0, (state.srcMeta?.frame_count || 1) - 1)}`;
+              drawCutCanvas();
+            };
+            live.src = `${API_BASE}/session/${state.sid}/track/${jobId}/live?max_dim=1440&_t=${Date.now()}`;
+          }
+          state.trackTimer = setTimeout(tick, 700);
           return;
         }
+        state.trackLiveFrame = null;
         state.trackTimer = null;
         state.trackJobId = null;
         $('trackBox').hidden = true;
@@ -794,7 +811,7 @@
 
   async function runAutoCut(mode) {
     if (!state.sid || !state.srcMeta) return showToast('Hãy tải Video hoặc Ảnh gốc lên trước.', 'err');
-    const btnMap = { birefnet: 'btnAutoBirefnet', hands_product: 'btnAutoHands', chroma: 'btnAutoChroma' };
+    const btnMap = { semantic: 'btnAutoBirefnet', chroma: 'btnAutoChroma' };
     const btn = $(btnMap[mode]);
     if (btn) btn.disabled = true;
     showToast('Đang chạy AI tách nền chi tiết...', 'info');
@@ -1575,8 +1592,7 @@
       btn.addEventListener('click', () => switchStep(btn.dataset.step));
     });
 
-    $('btnAutoBirefnet').addEventListener('click', () => runAutoCut('birefnet'));
-    $('btnAutoHands').addEventListener('click', () => runAutoCut('hands_product'));
+    $('btnAutoBirefnet').addEventListener('click', () => runAutoCut('semantic'));
     $('btnAutoChroma').addEventListener('click', () => runAutoCut('chroma'));
     $('btnApplyStrokes').addEventListener('click', submitStrokes);
 
