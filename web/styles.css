@@ -376,6 +376,7 @@ html, body {
 .scrubber-bar input[type="range"] { flex: 1 1 180px; min-width: 120px; accent-color: var(--accent); }
 .scrub-readout { font-size: 12px; font-weight: 700; min-width: 56px; }
 .keyframe-pills { display: flex; gap: 4px; flex-wrap: wrap; }
+.kf-pill-wrap { display: inline-flex; align-items: center; gap: 1px; }
 .kf-pill {
   padding: 2px 7px;
   border-radius: 999px;
@@ -386,6 +387,21 @@ html, body {
   font-weight: 700;
   cursor: pointer;
 }
+
+.kf-pill-x { border: none; background: none; color: var(--muted); font-size: 12px; font-weight: 700; cursor: pointer; padding: 0 3px; }
+.kf-pill-x:hover { color: #ef4444; }
+.track-range-input { width: 64px; padding: 3px 6px; font-size: 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: inherit; }
+.kf-timeline { position: relative; height: 22px; margin-top: 6px; border-radius: 6px; background: var(--surface-2); overflow: hidden; }
+.kf-band { position: absolute; top: 0; bottom: 0; background: var(--line); opacity: 0.6; }
+.kf-mark { position: absolute; top: 2px; bottom: 2px; width: 6px; margin-left: -3px; padding: 0; border: none; border-radius: 3px; cursor: pointer; }
+.kf-mark-manual { background: #22c55e; }
+.kf-mark-auto { background: #3b82f6; }
+.kf-mark-flag { background: #ef4444; }
+.track-box { margin-top: 6px; display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.track-box[hidden] { display: none; }
+.track-box .progress-track { flex: 1; }
+.track-fill { height: 100%; width: 0; background: var(--accent); transition: width 0.3s; }
+.track-stale { color: #b45309; font-weight: 700; font-size: 12px; }
 
 /* Right Inspector */
 .inspector-col {

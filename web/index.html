@@ -81,6 +81,22 @@
               <button type="button" id="btnUndoMask" class="btn btn-ghost btn-sm" title="Hoàn tác nét trước">↩ Hoàn tác</button>
               <button type="button" id="btnResetMask" class="btn btn-ghost btn-sm" title="Xóa vùng chọn của khung hiện tại">🔄 Xóa</button>
             </div>
+            <div class="tool-sep" aria-hidden="true"></div>
+            <div class="tool-group">
+              <button type="button" id="btnLockKeyframe" class="btn btn-accent btn-sm" title="Khóa khung hiện tại làm keyframe (phím K)">🔒 Khoá keyframe</button>
+              <label class="check-row compact" title="Cho phép AI tự phát hiện vật thể mới xuất hiện trong khung">
+                <input type="checkbox" id="chkAutoDetectNew" checked />
+                <span>Tự dò vật thể mới vào khung (tay, đồ vật)</span>
+              </label>
+              <button type="button" id="btnTrackAll" class="btn btn-secondary btn-sm">▶ Track toàn bộ</button>
+              <input type="number" id="trackStart" class="track-range-input" min="0" placeholder="Từ" title="Frame bắt đầu track" />
+              <button type="button" id="btnTrackStartCur" class="btn btn-ghost btn-xs" title="Lấy frame hiện tại">⌖</button>
+              <input type="number" id="trackEnd" class="track-range-input" min="0" placeholder="Đến" title="Frame kết thúc track" />
+              <button type="button" id="btnTrackEndCur" class="btn btn-ghost btn-xs" title="Lấy frame hiện tại">⌖</button>
+              <button type="button" id="btnTrackRange" class="btn btn-secondary btn-sm">▶ Track đoạn</button>
+              <button type="button" id="btnNextFlag" class="btn btn-ghost btn-sm" title="Nhảy tới frame lỗi kế tiếp (phím N)">⚠ Frame lỗi tiếp</button>
+              <span id="trackStaleLabel" class="track-stale" hidden>Keyframe đã đổi, cần Track lại</span>
+            </div>
             <div class="tool-group ml-auto">
               <div class="seg-control" role="group" aria-label="Chế độ hiển thị mask">
                 <button type="button" class="seg-btn active" data-cutview="overlay">Phủ xanh</button>
@@ -110,6 +126,12 @@
             <input type="range" id="cutFrameSlider" min="0" max="0" step="1" value="0" />
             <span id="cutFrameText" class="mono scrub-readout">0 / 0</span>
             <div id="confirmedPills" class="keyframe-pills"></div>
+          </div>
+          <div id="kfTimeline" class="kf-timeline" title="Vạch xanh lá: keyframe thủ công · xanh dương: tự động · đỏ: khung bị cờ"></div>
+          <div id="trackBox" class="track-box" hidden>
+            <div class="progress-track"><div id="trackProgressFill" class="track-fill"></div></div>
+            <span id="trackMsg" class="mono"></span>
+            <button type="button" id="btnTrackStop" class="btn btn-ghost btn-xs">Dừng</button>
           </div>
         </div>
 

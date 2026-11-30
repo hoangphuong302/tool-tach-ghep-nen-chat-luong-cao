@@ -58,6 +58,12 @@
     previewTimer: null,
     lastElapsedMs: 0,
     lastAutoTracked: false,
+    lastTracked: true,
+    keyframes: [],
+    trackFlags: [],
+    trackJobId: null,
+    trackTimer: null,
+    trackErrors: 0,
     spaceDown: false,
     renderTimer: null,
     activeJobId: null,
@@ -274,7 +280,8 @@
         strokeBgCanvas.width = comp.width;
         strokeBgCanvas.height = comp.height;
         clearStrokeLayers();
-        renderConfirmedPills([]);
+        state.trackFlags = [];
+    renderConfirmedPills([]);
         state.compLeftImg = null;
         state.compRightImg = null;
         $('compEmptyOverlay').hidden = false;
@@ -311,21 +318,218 @@
     state.hasPendingStrokes = false;
   }
 
+  const REASON_VI = {
+    disagree: 'Hai chiều track lệch nhau',
+    area_jump: 'Diện tích mask nhảy bất thường',
+    new_object: 'Có vật thể mới vào khung',
+  };
+
   function renderConfirmedPills(frames) {
+    state.keyframes = (frames || []).map((x) => (typeof x === 'number'
+      ? { frame: x, source: 'manual' }
+      : { frame: Number(x.frame), source: x.source || 'manual' }));
     const box = $('confirmedPills');
+    if (box) {
+      box.innerHTML = '';
+      state.keyframes.forEach(({ frame: f, source }) => {
+        const wrap = document.createElement('span');
+        wrap.className = 'kf-pill-wrap';
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'kf-pill';
+        b.textContent = `${source === 'auto' ? '🤖' : '🔒'} KF ${f}`;
+        b.title = source === 'auto' ? 'Keyframe tự động' : 'Keyframe thủ công';
+        b.onclick = () => gotoFrame(f);
+        const x = document.createElement('button');
+        x.type = 'button';
+        x.className = 'kf-pill-x';
+        x.textContent = '×';
+        x.title = 'Xóa keyframe này';
+        x.onclick = () => deleteKeyframe(f);
+        wrap.append(b, x);
+        box.appendChild(wrap);
+      });
+    }
+    renderKfTimeline();
+  }
+
+  function gotoFrame(f) {
+    state.cutFrame = f;
+    $('cutFrameSlider').value = f;
+    loadCutFrame(f);
+  }
+
+  function renderKfTimeline() {
+    const box = $('kfTimeline');
     if (!box) return;
+    const maxF = Math.max(1, (state.srcMeta?.frame_count || 1) - 1);
+    const pct = (f) => Math.min(100, Math.max(0, (f / maxF) * 100));
     box.innerHTML = '';
-    (frames || []).forEach((f) => {
-      const b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'kf-pill';
-      b.textContent = `KF ${f}`;
-      b.onclick = () => {
-        state.cutFrame = f;
-        $('cutFrameSlider').value = f;
-        loadCutFrame(f);
-      };
-      box.appendChild(b);
+    const frames = state.keyframes.map((k) => k.frame);
+    if (frames.length) {
+      const lo = pct(Math.min(...frames));
+      const hi = pct(Math.max(...frames));
+      const band = document.createElement('div');
+      band.className = 'kf-band';
+      band.style.left = `${lo}%`;
+      band.style.width = `${hi - lo}%`;
+      box.appendChild(band);
+    }
+    const addMark = (f, cls, title) => {
+      const m = document.createElement('button');
+      m.type = 'button';
+      m.className = `kf-mark ${cls}`;
+      m.style.left = `${pct(f)}%`;
+      m.title = title;
+      m.onclick = () => gotoFrame(f);
+      box.appendChild(m);
+    };
+    state.keyframes.forEach((k) => addMark(k.frame,
+      k.source === 'auto' ? 'kf-mark-auto' : 'kf-mark-manual',
+      `Khung ${k.frame}: ${k.source === 'auto' ? 'keyframe tự động' : 'keyframe thủ công'}`));
+    (state.trackFlags || []).forEach((fl) => addMark(fl.frame, 'kf-mark-flag',
+      `Khung ${fl.frame} bị cờ: ${REASON_VI[fl.reason] || fl.reason}`));
+  }
+
+  function updateTrackUI(st) {
+    state.trackFlags = st.track_flags || [];
+    $('trackStaleLabel').hidden = !st.track_stale;
+    renderConfirmedPills(st.keyframes || st.confirmed_frames || []);
+    const job = st.track_job;
+    if (job && job.status === 'running' && !state.trackJobId) pollTrackJob(job.job_id);
+  }
+
+  async function refreshTrackState() {
+    if (!state.sid) return;
+    try { updateTrackUI(await apiJson(`/session/${state.sid}/state`)); } catch (_) {}
+  }
+
+  async function deleteKeyframe(f) {
+    if (!state.sid || !confirm(`Xóa keyframe ở khung ${f}?`)) return;
+    try {
+      const res = await apiJson(`/session/${state.sid}/reset-mask`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ frame_idx: f }),
+      });
+      renderConfirmedPills(res.keyframes || res.confirmed_frames);
+      if (res.disk_mb !== undefined) updateDiskBadge(res.disk_mb);
+      if (f === state.cutFrame) {
+        clearStrokeLayers();
+        await loadCutFrame(f);
+      }
+      refreshTrackState();
+      showToast(`Đã xóa keyframe khung ${f}.`, 'ok');
+    } catch (err) {
+      showToast(`Lỗi xóa keyframe: ${err.message}`, 'err');
+    }
+  }
+
+  async function lockKeyframe() {
+    if (!state.sid) return;
+    try {
+      const res = await apiJson(`/session/${state.sid}/keyframe/lock`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ frame_idx: state.cutFrame }),
+      });
+      renderConfirmedPills(res.keyframes || res.confirmed_frames);
+      refreshTrackState();
+      showToast(`Đã khoá keyframe khung ${state.cutFrame}.`, 'ok');
+    } catch (err) {
+      showToast(`Lỗi khoá keyframe: ${err.message}`, 'err');
+    }
+  }
+
+  async function startTrack(start, end) {
+    if (!state.sid) return;
+    try {
+      const res = await apiJson(`/session/${state.sid}/track`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ start, end, auto_detect_new: $('chkAutoDetectNew').checked, sample_step: 1 }),
+      });
+      pollTrackJob(res.job_id);
+    } catch (err) {
+      showToast(err.status === 409 ? 'Đang có tiến trình render/track khác.' : `Lỗi track: ${err.message}`, 'err');
+    }
+  }
+
+  function pollTrackJob(jobId) {
+    clearTimeout(state.trackTimer);
+    state.trackJobId = jobId;
+    state.trackErrors = 0;
+    $('trackBox').hidden = false;
+    const tick = async () => {
+      try {
+        const job = await apiJson(`/session/${state.sid}/track/${jobId}`);
+        state.trackErrors = 0;
+        $('trackProgressFill').style.width = `${Math.round((job.progress || 0) * 100)}%`;
+        $('trackMsg').textContent = job.message || job.status;
+        if (job.status === 'running') {
+          state.trackTimer = setTimeout(tick, 1500);
+          return;
+        }
+        state.trackTimer = null;
+        state.trackJobId = null;
+        $('trackBox').hidden = true;
+        const done = { done: 'Track xong.', cancelled: 'Đã dừng track.' }[job.status];
+        showToast(done || `Track lỗi: ${job.message || job.status}`, job.status === 'done' ? 'ok' : (job.status === 'cancelled' ? 'info' : 'err'), 5000);
+        await refreshTrackState();
+        await loadCutFrame(state.cutFrame);
+      } catch (err) {
+        state.trackErrors += 1;
+        if (state.trackErrors <= 5) {
+          state.trackTimer = setTimeout(tick, 1500);
+        } else {
+          state.trackTimer = null;
+          state.trackJobId = null;
+          showToast(`Mất kết nối khi theo dõi track: ${err.message}`, 'err', 5000);
+        }
+      }
+    };
+    tick();
+  }
+
+  async function cancelTrack() {
+    if (!state.sid || !state.trackJobId) return;
+    try {
+      await apiJson(`/session/${state.sid}/track/${state.trackJobId}/cancel`, { method: 'POST' });
+      showToast('Đang dừng track...', 'info');
+    } catch (err) {
+      showToast(`Lỗi dừng track: ${err.message}`, 'err');
+    }
+  }
+
+  function gotoNextFlag() {
+    const next = (state.trackFlags || []).map((fl) => fl.frame)
+      .filter((f) => f > state.cutFrame).sort((a, b) => a - b)[0];
+    if (next === undefined) showToast('Không còn frame lỗi phía sau.', 'info');
+    else gotoFrame(next);
+  }
+
+  function bindTrackControls() {
+    $('btnLockKeyframe').addEventListener('click', lockKeyframe);
+    $('btnTrackAll').addEventListener('click', () => startTrack(null, null));
+    $('btnTrackRange').addEventListener('click', () => {
+      const s = $('trackStart').value;
+      const e = $('trackEnd').value;
+      if (s === '' || e === '') { showToast('Nhập frame bắt đầu và kết thúc.', 'info'); return; }
+      startTrack(Number(s), Number(e));
+    });
+    $('btnTrackStartCur').addEventListener('click', () => { $('trackStart').value = state.cutFrame; });
+    $('btnTrackEndCur').addEventListener('click', () => { $('trackEnd').value = state.cutFrame; });
+    $('btnNextFlag').addEventListener('click', gotoNextFlag);
+    $('btnTrackStop').addEventListener('click', cancelTrack);
+    window.addEventListener('keydown', (e) => {
+      if (state.currentStep !== 'cut' || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
+      const maxF = Math.max(0, (state.srcMeta?.frame_count || 1) - 1);
+      const k = e.key.toLowerCase();
+      if (k === 'k') lockKeyframe();
+      else if (k === 'n') gotoNextFlag();
+      else if (e.key === ',') gotoFrame(Math.max(0, state.cutFrame - 1));
+      else if (e.key === '.') gotoFrame(Math.min(maxF, state.cutFrame + 1));
     });
   }
 
@@ -574,7 +778,7 @@
         }),
       });
       clearStrokeLayers();
-      renderConfirmedPills(res.confirmed_frames);
+      renderConfirmedPills(res.keyframes || res.confirmed_frames);
       updateDiskBadge(res.disk_mb);
       await loadCutFrame(state.cutFrame);
       showToast(`Tách nền xong khung ${res.frame_idx} (${res.fg_pct}% vùng chọn)!`, 'ok');
@@ -603,7 +807,7 @@
         }),
       });
       clearStrokeLayers();
-      renderConfirmedPills(res.confirmed_frames);
+      renderConfirmedPills(res.keyframes || res.confirmed_frames);
       updateDiskBadge(res.disk_mb);
       await loadCutFrame(state.cutFrame);
       showToast(`Đã tách chủ thể vùng khoanh khung ${res.frame_idx} (${res.fg_pct}%)`, 'ok');
@@ -634,7 +838,7 @@
         }),
       });
       clearStrokeLayers();
-      renderConfirmedPills(res.confirmed_frames);
+      renderConfirmedPills(res.keyframes || res.confirmed_frames);
       updateDiskBadge(res.disk_mb);
       await loadCutFrame(state.cutFrame);
       showToast(`Đã bắt chi tiết & cập nhật khung ${res.frame_idx} (${res.fg_pct}%)`, 'ok');
@@ -811,6 +1015,7 @@
       }
       state.lastElapsedMs = data.elapsed_ms || 0;
       state.lastAutoTracked = Boolean(data.auto_tracked);
+      state.lastTracked = data.tracked !== false;
       $('compEmptyOverlay').hidden = true;
 
       const lImg = new Image();
@@ -892,9 +1097,10 @@
 
     const badge = $('compZoomBadge');
     if (badge) {
+      const untracked = state.lastTracked === false ? '⚠ Frame này chưa track – về Bước 1 bấm Track · ' : '';
       const autoPrefix = state.lastAutoTracked ? `⚡ Tự bắt khung ${state.compFrame} · ` : '';
       const modeHint = state.dragBgMode ? '✋ Đang kéo vị trí nền | Lăn chuột Zoom' : 'Kéo vạch chia | Lăn chuột Zoom';
-      badge.textContent = `${autoPrefix}${state.compZoom.toFixed(2)}× · ${state.lastElapsedMs}ms · ${modeHint}`;
+      badge.textContent = `${untracked}${autoPrefix}${state.compZoom.toFixed(2)}× · ${state.lastElapsedMs}ms · ${modeHint}`;
     }
   }
 
@@ -1178,7 +1384,8 @@
       state.compLeftImg = null;
       state.compRightImg = null;
       clearStrokeLayers();
-      renderConfirmedPills([]);
+      state.trackFlags = [];
+    renderConfirmedPills([]);
       updateDiskBadge(0);
       $('srcMetaTag').textContent = 'Chưa có file';
       $('srcMetaTag').classList.remove('ok');
@@ -1254,7 +1461,7 @@
         $('bgMetaTag').textContent = `${st.bg_meta.width}×${st.bg_meta.height} · ${st.bg_meta.frame_count}f`;
         $('bgMetaTag').classList.add('ok');
       }
-      renderConfirmedPills(st.confirmed_frames || []);
+      updateTrackUI(st);
 
       if (st.src_meta) {
         await loadCutFrame(state.cutFrame);
@@ -1361,7 +1568,7 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ frame_idx: state.cutFrame }),
         });
-        renderConfirmedPills(res.confirmed_frames);
+        renderConfirmedPills(res.keyframes || res.confirmed_frames);
         if (res.disk_mb !== undefined) updateDiskBadge(res.disk_mb);
         await loadCutFrame(state.cutFrame);
         showToast(res.ok ? 'Đã hoàn tác nét trước.' : (res.message || 'Không còn bước hoàn tác.'), res.ok ? 'ok' : 'info');
@@ -1380,7 +1587,7 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ frame_idx: state.cutFrame }),
         });
-        renderConfirmedPills(res.confirmed_frames);
+        renderConfirmedPills(res.keyframes || res.confirmed_frames);
         if (res.disk_mb !== undefined) updateDiskBadge(res.disk_mb);
         await loadCutFrame(state.cutFrame);
         showToast('Đã xóa vùng chọn khung hiện tại.', 'ok');
@@ -1594,6 +1801,7 @@
       if (gpuEl) gpuEl.textContent = h.cuda_available ? 'RTX CUDA Ready' : 'CPU Mode';
     }).catch(() => {});
 
+    bindTrackControls();
     restoreSavedSession();
   }
 

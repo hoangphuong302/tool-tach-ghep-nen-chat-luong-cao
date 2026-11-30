@@ -61,8 +61,8 @@ from src.segmentation import (
     refine_mask_with_sam2_negative,
     smart_roto_brush_refine,
     temporal_smooth_mask,
-    track_roto_video_masks,
 )
+from src.keyframe_tracker import track_with_keyframes, TrackingCancelled
 from src.spatial_align import (
     estimate_pair_similarity,
     estimate_source_camera_trajectory,
@@ -176,6 +176,11 @@ class SessionState:
     undo_stacks: Dict[int, List[np.ndarray]] = field(default_factory=dict)
     birefnet_alpha_by_frame: Dict[int, np.ndarray] = field(default_factory=dict)
     tracked_masks: List[Path] = field(default_factory=list)
+    keyframe_source: Dict[int, str] = field(default_factory=dict)
+    track_flags: Dict[int, str] = field(default_factory=dict)
+    track_stale_frames: set = field(default_factory=set)
+    track_jobs: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    track_revision: int = 0
 
     uploads: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     jobs: Dict[str, Dict[str, Any]] = field(default_factory=dict)
@@ -233,6 +238,10 @@ class SessionStore:
                     "bg_width": int(sess.bg_width),
                     "bg_height": int(sess.bg_height),
                     "jobs": jobs_clean,
+                    "keyframe_source": sess.keyframe_source,
+                    "track_flags": sess.track_flags,
+                    "track_stale_frames": sorted(sess.track_stale_frames),
+                    "track_jobs": {jid: {k: v for k, v in j.items() if k != "cancel_event"} for jid, j in sess.track_jobs.items()},
                 }
             meta_p = sess.work_dir / "session_meta.json"
             tmp_p = sess.work_dir / "session_meta.json.tmp"
@@ -290,6 +299,12 @@ class SessionStore:
                 continue
             jobs[str(jid)] = j_copy
 
+        tracked_dir = wdir / "tracked_masks"
+        tracked = [tracked_dir / f"{i:05d}.png" for i in range(len(src_frames))] if tracked_dir.is_dir() else []
+        track_jobs = meta.get("track_jobs") or {}
+        for j in track_jobs.values():
+            if j.get("status") == "running":
+                j.update(status="error", message="Máy chủ đã khởi động lại khi đang track.")
         sess = SessionState(
             session_id=sid,
             work_dir=wdir,
@@ -310,6 +325,11 @@ class SessionStore:
             bg_width=int(meta.get("bg_width", 0)),
             bg_height=int(meta.get("bg_height", 0)),
             confirmed_masks=confirmed,
+            tracked_masks=tracked,
+            keyframe_source={k: str((meta.get("keyframe_source") or {}).get(str(k), "manual")) for k in confirmed},
+            track_flags={int(k): str(v) for k, v in (meta.get("track_flags") or {}).items()},
+            track_stale_frames=set(meta.get("track_stale_frames") or []),
+            track_jobs=track_jobs,
             jobs=jobs,
         )
         with self._lock:
@@ -527,12 +547,28 @@ def _load_bgr(path: Path) -> np.ndarray:
 def _load_session_frame_mask(sess: SessionState, f_idx: int) -> Optional[np.ndarray]:
     if f_idx in sess.confirmed_masks and sess.confirmed_masks[f_idx].is_file():
         return load_mask(sess.confirmed_masks[f_idx])
-    if sess.tracked_masks and f_idx < len(sess.tracked_masks) and sess.tracked_masks[f_idx].is_file():
+    if f_idx not in sess.track_stale_frames and sess.tracked_masks and f_idx < len(sess.tracked_masks) and sess.tracked_masks[f_idx].is_file():
         return load_mask(sess.tracked_masks[f_idx])
     return None
 
 
-def _save_confirmed_mask(sess: SessionState, f_idx: int, mask: np.ndarray, push_undo: bool = True) -> Path:
+def _keyframes(sess: SessionState) -> List[Dict[str, Any]]:
+    return [{"frame": k, "source": sess.keyframe_source.get(k, "manual")} for k in sorted(sess.confirmed_masks)]
+
+
+def _mark_track_stale(sess: SessionState, f_idx: int) -> None:
+    keys = sorted(k for k in sess.confirmed_masks if k != f_idx)
+    lo = max((k for k in keys if k < f_idx), default=0)
+    hi = min((k for k in keys if k > f_idx), default=max(0, len(sess.src_frames) - 1))
+    sess.track_stale_frames.update(range(lo, hi + 1))
+    sess.track_revision += 1
+    sess.preview_auto_cache.clear()
+
+
+def _save_confirmed_mask(sess: SessionState, f_idx: int, mask: np.ndarray, push_undo: bool = True, source: str = "manual") -> Path:
+    if source == "auto" and f_idx in sess.confirmed_masks and sess.keyframe_source.get(f_idx, "manual") == "manual":
+        return sess.confirmed_masks[f_idx]
+    _mark_track_stale(sess, f_idx)
     conf_dir = sess.work_dir / "confirmed_masks"
     conf_dir.mkdir(parents=True, exist_ok=True)
     if push_undo:
@@ -546,6 +582,7 @@ def _save_confirmed_mask(sess: SessionState, f_idx: int, mask: np.ndarray, push_
     out_p = conf_dir / f"conf_{f_idx:05d}.png"
     save_mask(mask, out_p)
     sess.confirmed_masks[f_idx] = out_p
+    sess.keyframe_source[f_idx] = source
     sess.matte_cache.clear()
     sess.comp_cache.clear()
     sess.preview_auto_cache.clear()
@@ -611,6 +648,12 @@ def _ensure_preview_frame_matte(
     existing = _load_session_frame_mask(sess, f_idx)
     if existing is not None:
         soft_a = sess.birefnet_alpha_by_frame.get(f_idx) if f_idx in sess.confirmed_masks else None
+        if f_idx not in sess.confirmed_masks and legacy_app._is_ai_engine(_resolve_engine_label(req.matting_engine)):
+            binary = (existing > 0).astype(np.uint8)
+            outer = cv2.dilate(binary, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19))) > 0
+            inner = cv2.erode(binary, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))) > 0
+            soft_a = np.where(outer, run_birefnet_matting(src_bgr, max_size=768), 0).astype(np.float32)
+            soft_a[inner] = 1.0
         return existing, soft_a, False
 
     valid_conf = [k for k, p in sess.confirmed_masks.items() if p.is_file()]
@@ -942,6 +985,7 @@ def _run_render_job(sess: SessionState, job_id: str, req: RenderReq) -> None:
             src_media = sess.src_media
             bg_media = sess.bg_media
             tracked_paths = list(sess.tracked_masks)
+            track_stale = bool(sess.track_stale_frames)
             work = sess.work_dir
             # Free preview RAM caches before heavy MatAnyone 2 / GPU render so virtual memory stays lean
             sess.matte_cache.clear()
@@ -968,43 +1012,34 @@ def _run_render_job(sess: SessionState, job_id: str, req: RenderReq) -> None:
             p0 = _save_confirmed_mask(sess, 0, m0, push_undo=False)
             confirmed[0] = load_mask(p0)
 
-        matanyone2_paths: Optional[List[Path]] = None
+        if n_src > 1 and (track_stale or len(tracked_paths) != n_src or not all(p.is_file() for p in tracked_paths)):
+            job.update(progress=0.08, message="Đang chạy SAM 2.1 theo các keyframe...")
+            result = track_with_keyframes(work / "src_frames", work / "tracked_masks", confirmed,
+                existing={i: p for i, p in enumerate(tracked_paths) if p.is_file()},
+                progress_cb=lambda frac, msg: job.update(progress=0.08 + 0.20 * float(frac), message=msg))
+            with sess.lock:
+                for idx, mask in result.auto_keyframes.items():
+                    _save_confirmed_mask(sess, idx, mask, push_undo=False, source="auto")
+                    confirmed[idx] = mask
+                sess.tracked_masks = [result.mask_paths[i] for i in range(n_src)]
+                sess.track_flags = result.flags
+                sess.track_stale_frames.clear()
+                STORE.save_meta(sess)
+                tracked_paths = list(sess.tracked_masks)
+
         if n_src > 1 and req.matting_engine == "matanyone2":
-            job.update(progress=0.10, message="Đang chạy MatAnyone 2 GPU Video Matting...")
-            matanyone2_paths = run_matanyone2_video(
-                src_frames,
-                confirmed,
-                work / "matanyone2_alpha",
+            job.update(progress=0.28, message="Đang chạy MatAnyone 2 GPU Video Matting...")
+            alpha_or_mask_paths = [Path(p) for p in run_matanyone2_video(
+                src_frames, confirmed, work / "matanyone2_alpha",
                 max_internal_size=int(req.matanyone_max_size),
                 progress_cb=lambda done, tot: job.update(
-                    progress=0.10 + 0.35 * (done / max(tot, 1)),
-                    message=f"MatAnyone 2 GPU: {done}/{tot} frames...",
-                ),
-            )
-
-        if matanyone2_paths is not None:
-            alpha_or_mask_paths = [Path(p) for p in matanyone2_paths]
+                    progress=0.28 + 0.17 * (done / max(tot, 1)),
+                    message=f"MatAnyone 2 GPU: {done}/{tot} frames..."))]
             is_alpha_stream = True
         elif n_src == 1:
-            p_single = sess.confirmed_masks[next(iter(sess.confirmed_masks))]
-            alpha_or_mask_paths = [p_single]
+            alpha_or_mask_paths = [sess.confirmed_masks[next(iter(sess.confirmed_masks))]]
             is_alpha_stream = False
         else:
-            if len(tracked_paths) != n_src:
-                job.update(progress=0.12, message="Đang chạy SAM 2.1 Roto-Brush Tracking toàn bộ video...")
-                tracked = track_roto_video_masks(
-                    work / "src_frames",
-                    work / "tracked_masks",
-                    confirmed_masks=confirmed,
-                    prefer_best_checkpoint=ai_on,
-                    progress_cb=lambda f, tot: job.update(
-                        progress=0.12 + 0.30 * ((f + 1) / max(tot, 1)),
-                        message=f"SAM 2.1 Tracking: {f + 1}/{tot} frames...",
-                    ),
-                )
-                with sess.lock:
-                    sess.tracked_masks = [Path(p) for p in tracked]
-                tracked_paths = [Path(p) for p in tracked]
             alpha_or_mask_paths = tracked_paths
             is_alpha_stream = False
 
@@ -1012,39 +1047,19 @@ def _run_render_job(sess: SessionState, job_id: str, req: RenderReq) -> None:
         qa_report: Optional[Dict[str, Any]] = None
         if n_src > 2 and bool(req.auto_qa_heal):
             def _repropagate_healed(healed_kfs: Dict[int, np.ndarray]) -> None:
+                nonlocal tracked_paths
                 if not healed_kfs:
                     return
-                if is_alpha_stream and req.matting_engine == "matanyone2":
-                    merged_kfs = {**confirmed, **healed_kfs}
-                    h_sorted = sorted(healed_kfs.keys())
-                    # Group distant healed frames into tight clusters so a long 1000+ frame video
-                    # only re-propagates around actual defect windows instead of the whole video.
-                    clusters: List[List[int]] = [[h_sorted[0]]]
-                    for idx_h in h_sorted[1:]:
-                        if idx_h - clusters[-1][-1] <= 90:
-                            clusters[-1].append(idx_h)
-                        else:
-                            clusters.append([idx_h])
-                    for ci, cl in enumerate(clusters):
-                        win_lo = max(0, cl[0] - 36)
-                        win_hi = min(n_src, cl[-1] + 37)
-                        slice_frames = src_frames[win_lo:win_hi]
-                        slice_kfs = {k - win_lo: v for k, v in merged_kfs.items() if win_lo <= k < win_hi}
-                        if slice_frames and slice_kfs:
-                            heal_dir = work / f"matanyone2_qa_heal_{ci}"
-                            reprop_paths = run_matanyone2_video(
-                                slice_frames,
-                                slice_kfs,
-                                heal_dir,
-                                max_internal_size=int(req.matanyone_max_size),
-                            )
-                            for local_i, rp in enumerate(reprop_paths):
-                                g_i = win_lo + local_i
-                                if g_i in healed_kfs:
-                                    continue
-                                if rp.is_file():
-                                    shutil.copy2(rp, alpha_or_mask_paths[g_i])
-                            shutil.rmtree(heal_dir, ignore_errors=True)
+                merged_kfs = {**healed_kfs, **confirmed}
+                result = track_with_keyframes(work / "src_frames", work / "tracked_masks", merged_kfs,
+                    existing={i: p for i, p in enumerate(tracked_paths)}, auto_detect_new=False)
+                tracked_paths = [result.mask_paths[i] for i in range(n_src)]
+                if not is_alpha_stream:
+                    alpha_or_mask_paths[:] = tracked_paths
+                with sess.lock:
+                    sess.tracked_masks = list(tracked_paths)
+                    sess.track_flags.update(result.flags)
+                    STORE.save_meta(sess)
 
             dynamic_max_samples = min(44, max(20, n_src // 24))
             qa_report = audit_and_heal_video_mattes(
@@ -1055,7 +1070,7 @@ def _run_render_job(sess: SessionState, job_id: str, req: RenderReq) -> None:
                 min_samples=min(4, n_src),
                 max_samples=dynamic_max_samples,
                 use_birefnet_crosscheck=ai_on,
-                heal_repropagate_cb=_repropagate_healed if is_alpha_stream else None,
+                heal_repropagate_cb=_repropagate_healed,
                 progress_cb=lambda frac, msg: job.update(
                     progress=0.45 + 0.05 * float(frac),
                     message=msg,
@@ -1063,6 +1078,22 @@ def _run_render_job(sess: SessionState, job_id: str, req: RenderReq) -> None:
                 confirmed_frame_indices=set(confirmed.keys()),
             )
             job["qa_report"] = qa_report
+
+        # Preserve the tracked core while retaining the video model's soft boundary.
+        if is_alpha_stream and len(tracked_paths) == n_src:
+            outer_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19))
+            inner_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+            for i, alpha_path in enumerate(alpha_or_mask_paths):
+                mask = (load_mask(tracked_paths[i]) > 0).astype(np.uint8)
+                alpha = load_alpha(alpha_path)
+                if mask.shape != alpha.shape:
+                    mask = cv2.resize(mask, (alpha.shape[1], alpha.shape[0]), interpolation=cv2.INTER_NEAREST)
+                outer = cv2.dilate(mask, outer_kernel) > 0
+                inner = cv2.erode(mask, inner_kernel) > 0
+                alpha[~outer] = 0.0
+                alpha[inner] = 1.0
+                if not cv2.imwrite(str(alpha_path), np.clip(alpha * 255.0, 0, 255).astype(np.uint8)):
+                    raise RuntimeError(f"Không thể lưu alpha: {alpha_path}")
 
         # Camera tracking if requested and multiple frames exist
         cam_transforms = None
@@ -1300,8 +1331,6 @@ def _run_render_job(sess: SessionState, job_id: str, req: RenderReq) -> None:
 
         # Immediately purge heavy intermediate mask/alpha directories once MP4 is finalized
         shutil.rmtree(work / "matanyone2_alpha", ignore_errors=True)
-        shutil.rmtree(work / "tracked_masks", ignore_errors=True)
-        sess.tracked_masks = []
         release_neural_models()
         clear_vram()
 
@@ -1472,6 +1501,9 @@ def upload_complete(sid: str, uid: str):
     ext = dst_path.suffix.lower()
     role = up["role"]
     is_image = ext in IMAGE_SUFFIXES
+    with sess.lock:
+        if any(j.get("status") == "running" for j in (*sess.jobs.values(), *sess.track_jobs.values())):
+            raise HTTPException(status_code=409, detail="Đang render hoặc theo dõi; không thể thay media.")
     frames_dir = sess.work_dir / ("src_frames" if role == "source" else "bg_frames")
     frames, w, h, fps, dur = _ingest_uploaded_media(dst_path, frames_dir, is_image, up["filename"])
 
@@ -1490,6 +1522,11 @@ def upload_complete(sid: str, uid: str):
             sess.undo_stacks.clear()
             sess.birefnet_alpha_by_frame.clear()
             sess.tracked_masks = []
+            sess.keyframe_source.clear()
+            sess.track_flags.clear()
+            sess.track_stale_frames.clear()
+            shutil.rmtree(sess.work_dir / "tracked_masks", ignore_errors=True)
+            shutil.rmtree(sess.work_dir / "confirmed_masks", ignore_errors=True)
             sess.matte_cache.clear()
             sess.comp_cache.clear()
             sess.preview_auto_cache.clear()
@@ -1567,6 +1604,8 @@ def get_frame(
 def auto_cut(sid: str, req: AutoCutReq):
     sess = STORE.get(sid)
     with sess.lock:
+        if any(j.get("status") == "running" for j in sess.jobs.values()):
+            raise HTTPException(status_code=409, detail="Đang render; không thể sửa keyframe.")
         if not sess.src_frames:
             raise HTTPException(status_code=400, detail="Chưa tải video/ảnh gốc.")
         f_idx = int(np.clip(req.frame_idx, 0, len(sess.src_frames) - 1))
@@ -1599,13 +1638,15 @@ def auto_cut(sid: str, req: AutoCutReq):
         confirmed_list = sorted(sess.confirmed_masks.keys())
         disk_mb = _dir_size_mb(sess.work_dir)
 
-    return {"ok": True, "frame_idx": f_idx, "fg_pct": fg_pct, "confirmed_frames": confirmed_list, "disk_mb": disk_mb}
+    return {"ok": True, "frame_idx": f_idx, "fg_pct": fg_pct, "confirmed_frames": confirmed_list, "keyframes": _keyframes(sess), "disk_mb": disk_mb}
 
 
 @router.post("/api/session/{sid}/strokes")
 def apply_strokes(sid: str, req: StrokesReq):
     sess = STORE.get(sid)
     with sess.lock:
+        if any(j.get("status") == "running" for j in sess.jobs.values()):
+            raise HTTPException(status_code=409, detail="Đang render; không thể sửa keyframe.")
         if not sess.src_frames:
             raise HTTPException(status_code=400, detail="Chưa tải video/ảnh gốc.")
         f_idx = int(np.clip(req.frame_idx, 0, len(sess.src_frames) - 1))
@@ -1650,17 +1691,19 @@ def apply_strokes(sid: str, req: StrokesReq):
         confirmed_list = sorted(sess.confirmed_masks.keys())
         disk_mb = _dir_size_mb(sess.work_dir)
 
-    return {"ok": True, "frame_idx": f_idx, "fg_pct": fg_pct, "confirmed_frames": confirmed_list, "disk_mb": disk_mb}
+    return {"ok": True, "frame_idx": f_idx, "fg_pct": fg_pct, "confirmed_frames": confirmed_list, "keyframes": _keyframes(sess), "disk_mb": disk_mb}
 
 
 @router.post("/api/session/{sid}/undo")
 def undo_mask(sid: str, req: FrameActionReq):
     sess = STORE.get(sid)
     with sess.lock:
+        if any(j.get("status") == "running" for j in sess.jobs.values()):
+            raise HTTPException(status_code=409, detail="Đang render; không thể sửa keyframe.")
         f_idx = int(max(0, req.frame_idx))
         stack = sess.undo_stacks.get(f_idx) or []
         if not stack:
-            return {"ok": False, "message": "Không còn bước hoàn tác.", "confirmed_frames": sorted(sess.confirmed_masks.keys())}
+            return {"ok": False, "message": "Không còn bước hoàn tác.", "confirmed_frames": sorted(sess.confirmed_masks.keys()), "keyframes": _keyframes(sess)}
         item = stack.pop()
         if isinstance(item, tuple):
             prev_mask, prev_alpha = item
@@ -1671,14 +1714,18 @@ def undo_mask(sid: str, req: FrameActionReq):
         else:
             sess.birefnet_alpha_by_frame.pop(f_idx, None)
         _save_confirmed_mask(sess, f_idx, prev_mask, push_undo=False)
-        return {"ok": True, "confirmed_frames": sorted(sess.confirmed_masks.keys()), "disk_mb": _dir_size_mb(sess.work_dir)}
+        return {"ok": True, "confirmed_frames": sorted(sess.confirmed_masks.keys()), "keyframes": _keyframes(sess), "disk_mb": _dir_size_mb(sess.work_dir)}
 
 
 @router.post("/api/session/{sid}/reset-mask")
 def reset_mask(sid: str, req: FrameActionReq):
     sess = STORE.get(sid)
     with sess.lock:
+        if any(j.get("status") == "running" for j in sess.jobs.values()):
+            raise HTTPException(status_code=409, detail="Đang render; không thể sửa keyframe.")
         f_idx = int(max(0, req.frame_idx))
+        _mark_track_stale(sess, f_idx)
+        sess.keyframe_source.pop(f_idx, None)
         old_p = sess.confirmed_masks.pop(f_idx, None)
         if old_p is not None and old_p.is_file():
             old_p.unlink(missing_ok=True)
@@ -1688,7 +1735,7 @@ def reset_mask(sid: str, req: FrameActionReq):
         sess.preview_auto_cache.clear()
         sess.optical_profile_cache = None
         STORE.save_meta(sess)
-        return {"ok": True, "confirmed_frames": sorted(sess.confirmed_masks.keys()), "disk_mb": _dir_size_mb(sess.work_dir)}
+        return {"ok": True, "confirmed_frames": sorted(sess.confirmed_masks.keys()), "keyframes": _keyframes(sess), "disk_mb": _dir_size_mb(sess.work_dir)}
 
 
 @router.post("/api/session/{sid}/analyze-prompts")
@@ -1773,6 +1820,7 @@ def preview_composite(sid: str, req: PreviewReq):
         "width": w,
         "height": h,
         "auto_tracked": bool(auto_tracked),
+        "tracked": bool(req.frame_idx not in sess.track_stale_frames and 0 <= req.frame_idx < len(sess.tracked_masks) and sess.tracked_masks[req.frame_idx].is_file()),
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
     }
 
@@ -1826,8 +1874,131 @@ def get_session_state(sid: str):
         "src_meta": src_meta,
         "bg_meta": bg_meta,
         "confirmed_frames": confirmed_list,
+        "keyframes": _keyframes(sess),
+        "track_flags": [{"frame": k, "reason": v} for k, v in sorted(sess.track_flags.items())],
+        "tracked_count": sum(p.is_file() and i not in sess.track_stale_frames for i, p in enumerate(sess.tracked_masks)),
+        "track_stale": bool(sess.track_stale_frames),
+        "track_job": ({k: v for k, v in list(sess.track_jobs.values())[-1].items() if k in ("job_id", "status", "progress", "message")} if sess.track_jobs else None),
         "active_job": active_job,
     }
+
+
+class TrackReq(BaseModel):
+    start: Optional[int] = None
+    end: Optional[int] = None
+    auto_detect_new: bool = True
+    sample_step: int = Field(default=6, ge=1)
+
+
+def _run_track_job(sess: SessionState, jid: str, req: TrackReq) -> None:
+    job = sess.track_jobs[jid]
+    stage_dir = sess.work_dir / ("track_stage_" + jid)
+    try:
+        with sess.lock:
+            keyframes = {k: load_mask(p) for k, p in sess.confirmed_masks.items() if p.is_file()}
+            existing = {i: p for i, p in enumerate(sess.tracked_masks) if p.is_file()}
+            revision = sess.track_revision
+        result = track_with_keyframes(sess.work_dir / "src_frames", stage_dir, keyframes,
+            start=req.start, end=req.end, existing=existing, auto_detect_new=req.auto_detect_new,
+            sample_step=req.sample_step, progress_cb=lambda progress, message: job.update(progress=progress, message=message),
+            cancel_cb=job["cancel_event"].is_set)
+        with sess.lock:
+            if job["cancel_event"].is_set():
+                raise TrackingCancelled()
+            if revision != sess.track_revision:
+                raise RuntimeError("Keyframe đã thay đổi trong khi track; hãy chạy lại.")
+            dest_dir = sess.work_dir / "tracked_masks"
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            for idx, path in list(result.mask_paths.items()):
+                if Path(path).parent == stage_dir and Path(path).is_file():
+                    dest = dest_dir / f"{idx:05d}.png"
+                    os.replace(path, dest)
+                    result.mask_paths[idx] = dest
+            for idx, mask in result.auto_keyframes.items():
+                _save_confirmed_mask(sess, idx, mask, push_undo=False, source="auto")
+            n = len(sess.src_frames)
+            sess.tracked_masks = [result.mask_paths.get(i, sess.work_dir / "tracked_masks" / f"{i:05d}.png") for i in range(n)]
+            lo = max(0, req.start if req.start is not None else 0)
+            hi = min(n - 1, req.end if req.end is not None else n - 1)
+            sess.track_stale_frames.difference_update(range(lo, hi + 1))
+            sess.track_flags = {k: v for k, v in sess.track_flags.items() if not lo <= k <= hi}
+            sess.track_flags.update(result.flags)
+            sess.matte_cache.clear()
+            sess.comp_cache.clear()
+            sess.preview_auto_cache.clear()
+            job.update(status="done", progress=1.0, message="Đã hoàn tất theo dõi.",
+                       flags=[{"frame": k, "reason": v} for k, v in sorted(result.flags.items())],
+                       auto_keyframes=sorted(result.auto_keyframes))
+    except TrackingCancelled:
+        with sess.lock:
+            job.update(status="cancelled", message="Đã hủy theo dõi.")
+            sess.track_stale_frames.update(range(max(0, req.start or 0), min(len(sess.src_frames) - 1, req.end if req.end is not None else len(sess.src_frames) - 1) + 1))
+    except Exception as exc:
+        traceback.print_exc()
+        with sess.lock:
+            job.update(status="error", message=f"Lỗi theo dõi: {exc}")
+            sess.track_stale_frames.update(range(max(0, req.start or 0), min(len(sess.src_frames) - 1, req.end if req.end is not None else len(sess.src_frames) - 1) + 1))
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        STORE.save_meta(sess)
+
+
+@router.post("/api/session/{sid}/track")
+def start_track(sid: str, req: TrackReq):
+    sess = STORE.get(sid)
+    with sess.lock:
+        if not sess.confirmed_masks:
+            raise HTTPException(status_code=400, detail="Chưa có keyframe; hãy chọn vùng trước khi theo dõi.")
+        if any(j.get("status") == "running" for j in (*sess.jobs.values(), *sess.track_jobs.values())):
+            raise HTTPException(status_code=409, detail="Đang render hoặc theo dõi.")
+        n = len(sess.src_frames)
+        if not n or (req.start is not None and not 0 <= req.start < n) or (req.end is not None and not 0 <= req.end < n) or (req.start is not None and req.end is not None and req.start > req.end):
+            raise HTTPException(status_code=400, detail="Khoảng frame không hợp lệ.")
+        jid = uuid.uuid4().hex[:10]
+        sess.track_jobs[jid] = {"job_id": jid, "status": "running", "progress": 0.0, "message": "Đang chuẩn bị theo dõi...", "flags": [], "auto_keyframes": [], "cancel_event": threading.Event()}
+        STORE.save_meta(sess)
+    threading.Thread(target=_run_track_job, args=(sess, jid, req), daemon=True).start()
+    return {"ok": True, "job_id": jid}
+
+
+@router.get("/api/session/{sid}/track/{job_id}")
+def track_status(sid: str, job_id: str):
+    sess = STORE.get(sid)
+    with sess.lock:
+        job = sess.track_jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ theo dõi.")
+        return {k: job.get(k, [] if k in ("flags", "auto_keyframes") else "") for k in ("status", "progress", "message", "flags", "auto_keyframes")} | {"keyframes": _keyframes(sess)}
+
+
+@router.post("/api/session/{sid}/track/{job_id}/cancel")
+def cancel_track(sid: str, job_id: str):
+    sess = STORE.get(sid)
+    with sess.lock:
+        job = sess.track_jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ theo dõi.")
+        if job.get("status") == "running" and job.get("cancel_event"):
+            job["cancel_event"].set()
+    return {"ok": True}
+
+
+@router.post("/api/session/{sid}/keyframe/lock")
+def lock_keyframe(sid: str, req: FrameActionReq):
+    sess = STORE.get(sid)
+    with sess.lock:
+        if any(j.get("status") == "running" for j in sess.jobs.values()):
+            raise HTTPException(status_code=409, detail="Đang render; không thể sửa keyframe.")
+        if not 0 <= req.frame_idx < len(sess.src_frames):
+            raise HTTPException(status_code=400, detail="Frame không hợp lệ.")
+        mask = _load_session_frame_mask(sess, req.frame_idx)
+        if mask is None:
+            candidates = [v[0] for k, v in sess.preview_auto_cache.items() if k[0] == req.frame_idx]
+            mask = candidates[-1] if candidates else None
+        if mask is None:
+            raise HTTPException(status_code=400, detail="Frame chưa có mask hiển thị.")
+        _save_confirmed_mask(sess, req.frame_idx, mask, source="manual")
+        return {"ok": True, "confirmed_frames": sorted(sess.confirmed_masks), "keyframes": _keyframes(sess)}
 
 
 @router.post("/api/session/{sid}/render")
@@ -1836,6 +2007,8 @@ def start_render(sid: str, req: RenderReq):
     with sess.lock:
         if not sess.src_frames:
             raise HTTPException(status_code=400, detail="Chưa có video/ảnh gốc để xuất.")
+        if any(j.get("status") == "running" for j in sess.track_jobs.values()):
+            raise HTTPException(status_code=409, detail="Đang theo dõi mask.")
         for active in sess.jobs.values():
             if active.get("status") == "running":
                 return {"job_id": active["job_id"], "status": "running"}
