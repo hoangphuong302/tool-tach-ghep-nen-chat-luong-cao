@@ -108,7 +108,19 @@ def _fill_mask_holes(
     inv = (1 - m).astype(np.uint8)
     num_cc, labels, stats, _ = cv2.connectedComponentsWithStats(inv, connectivity=8)
 
-    use_color_guard = bgr is not None and bgr.shape[:2] == (h, w) and num_cc > 1
+    candidates = []
+    for cid in range(1, num_cc):
+        x0 = stats[cid, cv2.CC_STAT_LEFT]
+        y0 = stats[cid, cv2.CC_STAT_TOP]
+        cw = stats[cid, cv2.CC_STAT_WIDTH]
+        ch = stats[cid, cv2.CC_STAT_HEIGHT]
+        touches_border = (x0 <= 0) or (y0 <= 0) or (x0 + cw >= w) or (y0 + ch >= h)
+        if not touches_border and stats[cid, cv2.CC_STAT_AREA] <= max_hole_area:
+            candidates.append(cid)
+    if not candidates:
+        return m
+
+    use_color_guard = bgr is not None and bgr.shape[:2] == (h, w)
     if use_color_guard:
         assert bgr is not None
         lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
@@ -134,32 +146,30 @@ def _fill_mask_holes(
         w_lab = None
         k5 = None
 
-    for cid in range(1, num_cc):
-        x0 = stats[cid, cv2.CC_STAT_LEFT]
-        y0 = stats[cid, cv2.CC_STAT_TOP]
-        cw = stats[cid, cv2.CC_STAT_WIDTH]
-        ch = stats[cid, cv2.CC_STAT_HEIGHT]
-        area = stats[cid, cv2.CC_STAT_AREA]
-        touches_border = (x0 <= 0) or (y0 <= 0) or (x0 + cw >= w) or (y0 + ch >= h)
-        if touches_border or area > max_hole_area:
-            continue
+    # Work inside each hole's bounding box (+2 px for the 5x5 ring dilation): identical
+    # results, without full-frame comparisons for every tiny screen-icon hole.
+    for cid in candidates:
+        x0 = max(0, stats[cid, cv2.CC_STAT_LEFT] - 2)
+        y0 = max(0, stats[cid, cv2.CC_STAT_TOP] - 2)
+        x1 = min(w, stats[cid, cv2.CC_STAT_LEFT] + stats[cid, cv2.CC_STAT_WIDTH] + 2)
+        y1 = min(h, stats[cid, cv2.CC_STAT_TOP] + stats[cid, cv2.CC_STAT_HEIGHT] + 2)
+        roi = np.s_[y0:y1, x0:x1]
+        comp = labels[roi] == cid
         if use_color_guard and bg_q is not None:
-            comp = labels == cid
-            if ext_is_green and float(np.mean(is_green_soft[comp])) > 0.30:
+            if ext_is_green and float(np.mean(is_green_soft[roi][comp])) > 0.30:
                 continue
-            hole_med = np.median(lab[comp], axis=0)
+            lab_roi = lab[roi]
+            hole_med = np.median(lab_roi[comp], axis=0)
             d_bg = float(np.min(np.linalg.norm((bg_q - hole_med[None, :]) * w_lab[None, :], axis=1)))
-            fg_ring = (cv2.dilate(comp.astype(np.uint8), k5) > 0) & (m > 0)
+            fg_ring = (cv2.dilate(comp.astype(np.uint8), k5) > 0) & (m[roi] > 0)
             if np.any(fg_ring):
-                fg_med = np.median(lab[fg_ring], axis=0)
+                fg_med = np.median(lab_roi[fg_ring], axis=0)
                 d_fg = float(np.linalg.norm((fg_med - hole_med) * w_lab))
             else:
                 d_fg = 1e9
             if d_bg < d_fg * 0.95 or d_bg < 22.0:
                 continue
-            m[comp] = 1
-        else:
-            m[labels == cid] = 1
+        m[roi][comp] = 1
     return m
 
 

@@ -104,6 +104,9 @@ def _add_prompts(predictor, state, boundaries, keyframes, diagonal):
         mask = keyframes[frame_idx]
         predictor.add_new_mask(inference_state=state, frame_idx=frame_idx, obj_id=1, mask=mask > 0)
         components = _components(mask, min_area, limit=6)
+        if len(components) < 2:
+            # A single part is exactly obj 1 again; tracking it twice doubles SAM2 cost for nothing.
+            components = []
         matches = _match_components(first_components, components, 0.12 * diagonal)
         for index, (component, _) in enumerate(components):
             obj_id = 10 + matches[index] if index in matches else next_id
