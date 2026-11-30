@@ -614,7 +614,8 @@ def _load_matanyone2(device: str):
 class MatAnyone2Stepper:
     """Run MatAnyone 2 one frame at a time, with explicit semantic anchors."""
 
-    def __init__(self, max_internal_size: int):
+    def __init__(self, max_internal_size: int, n_warmup: int = 6):
+        self.n_warmup = max(1, int(n_warmup))
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.model = _load_matanyone2(self.device)
         self.max_internal_size = int(max_internal_size)
@@ -643,7 +644,10 @@ class MatAnyone2Stepper:
                     seed_mask = cv2.resize(seed_mask, (target_w, target_h), interpolation=cv2.INTER_NEAREST)
                 seed = torch.from_numpy((seed_mask > 0).astype(np.float32) * 255.0).to(self.device)
                 self.core.step(image, seed, objects=[1])
-                output = self.core.step(image, first_frame_pred=True)
+                # Same warm-up as run_matanyone2_video: one refinement pass leaves the
+                # seed frame coarse, and the following frames then visibly settle.
+                for _ in range(self.n_warmup):
+                    output = self.core.step(image, first_frame_pred=True)
             else:
                 output = self.core.step(image)
             return _tensor_to_alpha_np(self.core.output_prob_to_mask(output), (w, h))
