@@ -16,6 +16,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 _MATANYONE2_ROOT = _REPO_ROOT / "third_party" / "MatAnyone2"
 
 _SLOT_LOCK = threading.Lock()
+MATTE_MODEL_LOCK = threading.RLock()
 _MODEL_SLOT: Dict[str, object] = {"kind": None, "payload": {}}
 
 
@@ -608,6 +609,49 @@ def _load_matanyone2(device: str):
         _MODEL_SLOT["kind"] = "matanyone2"
         _MODEL_SLOT["payload"] = {"model": model, "device": device}
     return model
+
+
+class MatAnyone2Stepper:
+    """Run MatAnyone 2 one frame at a time, with explicit semantic anchors."""
+
+    def __init__(self, max_internal_size: int):
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.model = _load_matanyone2(self.device)
+        self.max_internal_size = int(max_internal_size)
+        self.core = None
+
+    def __call__(
+        self, frame_idx: int, frame_bgr: np.ndarray, seed_mask: Optional[np.ndarray]
+    ) -> np.ndarray:
+        from matanyone2.inference.inference_core import InferenceCore
+
+        h, w = frame_bgr.shape[:2]
+        target_h, target_w = h, w
+        if 0 < self.max_internal_size < min(h, w):
+            scale = self.max_internal_size / min(h, w)
+            target_h, target_w = max(32, round(h * scale)), max(32, round(w * scale))
+            frame_bgr = cv2.resize(frame_bgr, (target_w, target_h), interpolation=cv2.INTER_AREA)
+        rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        image = torch.from_numpy(rgb).permute(2, 0, 1).to(device=self.device, dtype=torch.float32).div_(255.0)
+
+        context = torch.amp.autocast("cuda", dtype=torch.float16) if self.device == "cuda" else _null_ctx()
+        with torch.inference_mode(), context:
+            if seed_mask is not None:
+                self.core = InferenceCore(self.model, device=self.device)
+                self.core.max_internal_size = -1
+                if (target_h, target_w) != (h, w):
+                    seed_mask = cv2.resize(seed_mask, (target_w, target_h), interpolation=cv2.INTER_NEAREST)
+                seed = torch.from_numpy((seed_mask > 0).astype(np.float32) * 255.0).to(self.device)
+                self.core.step(image, seed, objects=[1])
+                output = self.core.step(image, first_frame_pred=True)
+            else:
+                output = self.core.step(image)
+            return _tensor_to_alpha_np(self.core.output_prob_to_mask(output), (w, h))
+
+    def close(self) -> None:
+        self.core = None
+        self.model = None
+        release_neural_models()
 
 
 def _load_rgb_cpu_tensor(

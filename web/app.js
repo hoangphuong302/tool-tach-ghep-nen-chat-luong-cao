@@ -322,6 +322,7 @@
     disagree: 'Hai chiều track lệch nhau',
     area_jump: 'Diện tích mask nhảy bất thường',
     new_object: 'Có vật thể mới vào khung',
+    keyframe_gap: 'Keyframe còn ăn khe nền',
   };
 
   function renderConfirmedPills(frames) {
@@ -441,6 +442,36 @@
     }
   }
 
+  async function healKeyframeGaps() {
+    if (!state.sid) return;
+    const btn = $('btnHealGaps');
+    const sid = state.sid;
+    btn.disabled = true;
+    showToast('Đang chữa khe nền keyframe...', 'info');
+    try {
+      const res = await apiJson(`/session/${sid}/keyframe/heal-gaps`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ frames: null }),
+      });
+      if (state.sid !== sid) return;
+      renderConfirmedPills(res.keyframes || res.confirmed_frames);
+      if (res.healed.length === 0) {
+        showToast('Chưa có keyframe để chữa khe nền.', 'info');
+        return;
+      }
+      await refreshTrackState();
+      if (state.sid !== sid) return;
+      await loadCutFrame(state.cutFrame);
+      const summary = res.healed.map(({ frame, removed_px }) => `Khung ${frame} bỏ ${removed_px.toLocaleString('vi-VN')} px`);
+      showToast(`${summary.join(', ')}. Bấm Track lại.`, 'ok', 10000);
+    } catch (err) {
+      if (state.sid === sid) showToast(`Lỗi chữa khe nền: ${err.message}`, 'err');
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
   async function startTrack(start, end) {
     if (!state.sid) return;
     try {
@@ -510,6 +541,7 @@
 
   function bindTrackControls() {
     $('btnLockKeyframe').addEventListener('click', lockKeyframe);
+    $('btnHealGaps').addEventListener('click', healKeyframeGaps);
     $('btnTrackAll').addEventListener('click', () => startTrack(null, null));
     $('btnTrackRange').addEventListener('click', () => {
       const s = $('trackStart').value;

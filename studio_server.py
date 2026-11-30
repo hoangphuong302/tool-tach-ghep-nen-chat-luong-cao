@@ -37,12 +37,18 @@ from src.flow_prompt_engine import (
     analyze_video_optical_profile,
     generate_matched_background_prompts,
 )
+from src.matte_engine import guided_video_matte, matte_single_frame
+
+# Matte Engine v2 removes background gaps but still flickers more than legacy MatAnyone2
+# on the reference clip; keep it opt-in until the bench shows no metric regressed.
+USE_MATTE_ENGINE_V2 = os.environ.get("MATTE_ENGINE_V2", "0") == "1"
 from src.matte_qa import (
     audit_and_heal_video_mattes,
     heal_universal_structural_defects,
     is_green_screen_scene,
 )
 from src.neural_matting import (
+    MATTE_MODEL_LOCK,
     estimate_foreground_pymatting,
     release_neural_models,
     run_birefnet_matting,
@@ -59,10 +65,11 @@ from src.segmentation import (
     clear_vram,
     preview_single_frame_mask,
     refine_mask_with_sam2_negative,
+    release_sam2_cache,
     smart_roto_brush_refine,
     temporal_smooth_mask,
 )
-from src.keyframe_tracker import track_with_keyframes, TrackingCancelled
+from src.keyframe_tracker import heal_keyframe_gaps, track_with_keyframes, TrackingCancelled
 from src.spatial_align import (
     estimate_pair_similarity,
     estimate_source_camera_trajectory,
@@ -475,6 +482,10 @@ class FrameActionReq(BaseModel):
     frame_idx: int = 0
 
 
+class HealKeyframeGapsReq(BaseModel):
+    frames: Optional[List[int]] = None
+
+
 class AnalyzePromptsReq(BaseModel):
     target_background_vi: str = "Quán cà phê hiện đại hoặc phòng đọc sách ánh sáng tự nhiên"
     subject_description_vi: str = ""
@@ -544,12 +555,19 @@ def _load_bgr(path: Path) -> np.ndarray:
     return img
 
 
+def _current_tracked_mask_path(sess: SessionState, f_idx: int) -> Optional[Path]:
+    if f_idx not in sess.track_stale_frames and 0 <= f_idx < len(sess.tracked_masks):
+        path = sess.tracked_masks[f_idx]
+        if path.is_file():
+            return path
+    return None
+
+
 def _load_session_frame_mask(sess: SessionState, f_idx: int) -> Optional[np.ndarray]:
     if f_idx in sess.confirmed_masks and sess.confirmed_masks[f_idx].is_file():
         return load_mask(sess.confirmed_masks[f_idx])
-    if f_idx not in sess.track_stale_frames and sess.tracked_masks and f_idx < len(sess.tracked_masks) and sess.tracked_masks[f_idx].is_file():
-        return load_mask(sess.tracked_masks[f_idx])
-    return None
+    path = _current_tracked_mask_path(sess, f_idx)
+    return load_mask(path) if path is not None else None
 
 
 def _keyframes(sess: SessionState) -> List[Dict[str, Any]]:
@@ -589,6 +607,29 @@ def _save_confirmed_mask(sess: SessionState, f_idx: int, mask: np.ndarray, push_
     sess.optical_profile_cache = None
     STORE.save_meta(sess)
     return out_p
+
+
+def _heal_confirmed_keyframes(sess: SessionState, frames: List[int]) -> List[Dict[str, int]]:
+    healed = []
+    if not frames:
+        return healed
+    release_neural_models()
+    try:
+        for f_idx in frames:
+            frame = _load_bgr(sess.src_frames[f_idx])
+            mask = load_mask(sess.confirmed_masks[f_idx])
+            new_mask, info = heal_keyframe_gaps(frame, mask)
+            removed_px = int(info["removed_px"])
+            if removed_px:
+                source = sess.keyframe_source.get(f_idx, "manual")
+                _save_confirmed_mask(sess, f_idx, new_mask, push_undo=True, source=source)
+                alpha = sess.birefnet_alpha_by_frame.get(f_idx)
+                if alpha is not None:
+                    sess.birefnet_alpha_by_frame[f_idx] = np.where((mask > 0) & (new_mask == 0), 0, alpha)
+            healed.append({"frame": f_idx, "removed_px": removed_px})
+    finally:
+        release_sam2_cache()
+    return healed
 
 
 def _get_bg_frame_bgr(
@@ -645,15 +686,23 @@ def _ensure_preview_frame_matte(
     Unconfirmed frames auto-segment on demand from the nearest confirmed keyframe
     so frame scrubbing and sliders work seamlessly across the entire timeline.
     """
+    tracked_path = _current_tracked_mask_path(sess, f_idx)
+    if tracked_path is not None and req.matting_engine in ("birefnet", "matanyone2", "vitmatte"):
+        cache_key = ("tracked", f_idx, sess.track_revision, tracked_path.stat().st_mtime_ns, req.matting_engine)
+        cached = sess.preview_auto_cache.get(cache_key)
+        if cached is None:
+            mask = load_mask(tracked_path)
+            engine = "birefnet" if req.matting_engine == "birefnet" else "vitmatte"
+            cached = (mask, matte_single_frame(src_bgr, mask, engine=engine))
+            sess.preview_auto_cache[cache_key] = cached
+        sess.preview_auto_cache.move_to_end(cache_key)
+        while len(sess.preview_auto_cache) > 24:
+            sess.preview_auto_cache.popitem(last=False)
+        return cached[0], cached[1], False
+
     existing = _load_session_frame_mask(sess, f_idx)
     if existing is not None:
         soft_a = sess.birefnet_alpha_by_frame.get(f_idx) if f_idx in sess.confirmed_masks else None
-        if f_idx not in sess.confirmed_masks and legacy_app._is_ai_engine(_resolve_engine_label(req.matting_engine)):
-            binary = (existing > 0).astype(np.uint8)
-            outer = cv2.dilate(binary, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19))) > 0
-            inner = cv2.erode(binary, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))) > 0
-            soft_a = np.where(outer, run_birefnet_matting(src_bgr, max_size=768), 0).astype(np.float32)
-            soft_a[inner] = 1.0
         return existing, soft_a, False
 
     valid_conf = [k for k, p in sess.confirmed_masks.items() if p.is_file()]
@@ -755,10 +804,15 @@ def _get_matte_and_fg(
     if auto_tracked:
         m_sig: Tuple[object, ...] = ("auto", f_idx, bool(legacy_app._is_ai_engine(engine_label)))
     else:
-        mask_path = sess.confirmed_masks.get(f_idx) or (
-            sess.tracked_masks[f_idx] if f_idx < len(sess.tracked_masks) else None
+        tracked_path = _current_tracked_mask_path(sess, f_idx)
+        mask_path = (
+            tracked_path if soft_alpha is not None and tracked_path is not None
+            else sess.confirmed_masks.get(f_idx) or tracked_path
         )
-        m_sig = (str(mask_path), mask_path.stat().st_mtime_ns) if mask_path and mask_path.is_file() else (f_idx,)
+        m_sig = (
+            (str(mask_path), mask_path.stat().st_mtime_ns, sess.track_revision)
+            if mask_path and mask_path.is_file() else (f_idx, sess.track_revision)
+        )
 
     biref_sig = hashlib.sha1(soft_alpha[:16, :16].tobytes()).hexdigest() if soft_alpha is not None else "none"
 
@@ -792,8 +846,10 @@ def _get_matte_and_fg(
     if (
         soft_alpha is not None
         and soft_alpha.shape == (h, w)
-        and (f_idx in sess.confirmed_masks or auto_tracked)
-        and req.matting_engine in ("birefnet", "matanyone2")
+        and (
+            req.matting_engine in ("birefnet", "matanyone2")
+            or (req.matting_engine == "vitmatte" and _current_tracked_mask_path(sess, f_idx) is not None)
+        )
     ):
         alpha = (
             refine_alpha_edge_controls(
@@ -1029,12 +1085,17 @@ def _run_render_job(sess: SessionState, job_id: str, req: RenderReq) -> None:
 
         if n_src > 1 and req.matting_engine == "matanyone2":
             job.update(progress=0.28, message="Đang chạy MatAnyone 2 GPU Video Matting...")
-            alpha_or_mask_paths = [Path(p) for p in run_matanyone2_video(
-                src_frames, confirmed, work / "matanyone2_alpha",
-                max_internal_size=int(req.matanyone_max_size),
-                progress_cb=lambda done, tot: job.update(
-                    progress=0.28 + 0.17 * (done / max(tot, 1)),
-                    message=f"MatAnyone 2 GPU: {done}/{tot} frames..."))]
+            _ma_progress = lambda done, tot: job.update(
+                progress=0.28 + 0.17 * (done / max(tot, 1)),
+                message=f"MatAnyone 2 GPU: {done}/{tot} frames...")
+            if USE_MATTE_ENGINE_V2:
+                alpha_or_mask_paths = guided_video_matte(
+                    src_frames, tracked_paths, confirmed, work / "matanyone2_alpha",
+                    max_internal_size=int(req.matanyone_max_size), progress_cb=_ma_progress)
+            else:
+                alpha_or_mask_paths = [Path(p) for p in run_matanyone2_video(
+                    src_frames, confirmed, work / "matanyone2_alpha",
+                    max_internal_size=int(req.matanyone_max_size), progress_cb=_ma_progress)]
             is_alpha_stream = True
         elif n_src == 1:
             alpha_or_mask_paths = [sess.confirmed_masks[next(iter(sess.confirmed_masks))]]
@@ -1054,11 +1115,23 @@ def _run_render_job(sess: SessionState, job_id: str, req: RenderReq) -> None:
                 result = track_with_keyframes(work / "src_frames", work / "tracked_masks", merged_kfs,
                     existing={i: p for i, p in enumerate(tracked_paths)}, auto_detect_new=False)
                 tracked_paths = [result.mask_paths[i] for i in range(n_src)]
-                if not is_alpha_stream:
+                if is_alpha_stream and not USE_MATTE_ENGINE_V2:
+                    alpha_or_mask_paths[:] = [Path(p) for p in run_matanyone2_video(
+                        src_frames, merged_kfs, work / "matanyone2_alpha",
+                        max_internal_size=int(req.matanyone_max_size))]
+                elif is_alpha_stream:
+                    alpha_or_mask_paths[:] = guided_video_matte(
+                        src_frames, tracked_paths, merged_kfs, work / "matanyone2_alpha",
+                        max_internal_size=int(req.matanyone_max_size),
+                    )
+                else:
                     alpha_or_mask_paths[:] = tracked_paths
                 with sess.lock:
                     sess.tracked_masks = list(tracked_paths)
                     sess.track_flags.update(result.flags)
+                    sess.matte_cache.clear()
+                    sess.comp_cache.clear()
+                    sess.preview_auto_cache.clear()
                     STORE.save_meta(sess)
 
             dynamic_max_samples = min(44, max(20, n_src // 24))
@@ -1078,22 +1151,6 @@ def _run_render_job(sess: SessionState, job_id: str, req: RenderReq) -> None:
                 confirmed_frame_indices=set(confirmed.keys()),
             )
             job["qa_report"] = qa_report
-
-        # Preserve the tracked core while retaining the video model's soft boundary.
-        if is_alpha_stream and len(tracked_paths) == n_src:
-            outer_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19))
-            inner_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
-            for i, alpha_path in enumerate(alpha_or_mask_paths):
-                mask = (load_mask(tracked_paths[i]) > 0).astype(np.uint8)
-                alpha = load_alpha(alpha_path)
-                if mask.shape != alpha.shape:
-                    mask = cv2.resize(mask, (alpha.shape[1], alpha.shape[0]), interpolation=cv2.INTER_NEAREST)
-                outer = cv2.dilate(mask, outer_kernel) > 0
-                inner = cv2.erode(mask, inner_kernel) > 0
-                alpha[~outer] = 0.0
-                alpha[inner] = 1.0
-                if not cv2.imwrite(str(alpha_path), np.clip(alpha * 255.0, 0, 255).astype(np.uint8)):
-                    raise RuntimeError(f"Không thể lưu alpha: {alpha_path}")
 
         # Camera tracking if requested and multiple frames exist
         cam_transforms = None
@@ -1300,12 +1357,12 @@ def _run_render_job(sess: SessionState, job_id: str, req: RenderReq) -> None:
                 if raw_fg_opt is not None and (needs_edge_refine or (scene_is_green and not req.despill_green)):
                     raw_fg_opt = None
 
-                alpha_stable = stabilize_alpha_temporal(
+                alpha_stable = alpha_t if is_alpha_stream else stabilize_alpha_temporal(
                     alpha_t,
                     prev_alpha,
                     src_bgr,
                     prev_src,
-                    temporal_weight=0.25 if is_alpha_stream else 0.35,
+                    temporal_weight=0.35,
                 )
                 prev_alpha = alpha_stable
                 prev_src = src_bgr
@@ -1612,29 +1669,35 @@ def auto_cut(sid: str, req: AutoCutReq):
         src_bgr = _load_bgr(sess.src_frames[f_idx])
 
         use_ai = legacy_app._is_ai_engine(_resolve_engine_label(req.engine))
+        alpha = None
         if req.mode == "chroma":
             if use_ai:
                 alpha_raw = run_birefnet_matting(src_bgr, max_size=1024)
                 alpha, _, _ = heal_universal_structural_defects(src_bgr, alpha_raw, clean_green_crevices=True)
                 mask = (alpha >= 0.45).astype(np.uint8)
-                sess.birefnet_alpha_by_frame[f_idx] = alpha
             else:
                 mask = auto_chroma_key_mask(src_bgr)
-                sess.birefnet_alpha_by_frame.pop(f_idx, None)
         elif req.mode in ("hands_product", "universal_hybrid"):
             mask, alpha = auto_cut_universal_hybrid(
                 src_bgr,
                 max_size=1024,
                 prefer_best_checkpoint=use_ai,
             )
-            sess.birefnet_alpha_by_frame[f_idx] = alpha
         else:
             alpha = run_birefnet_matting(src_bgr, max_size=1024)
             mask = (alpha >= 0.45).astype(np.uint8)
-            sess.birefnet_alpha_by_frame[f_idx] = alpha
 
-        _save_confirmed_mask(sess, f_idx, mask, push_undo=True)
-        fg_pct = round(float(np.mean(mask > 0)) * 100.0, 1)
+        release_neural_models()
+        try:
+            new_mask, _ = heal_keyframe_gaps(src_bgr, mask)
+        finally:
+            release_sam2_cache()
+        _save_confirmed_mask(sess, f_idx, new_mask, push_undo=True)
+        if alpha is None:
+            sess.birefnet_alpha_by_frame.pop(f_idx, None)
+        else:
+            sess.birefnet_alpha_by_frame[f_idx] = np.where((mask > 0) & (new_mask == 0), 0, alpha)
+        fg_pct = round(float(np.mean(new_mask > 0)) * 100.0, 1)
         confirmed_list = sorted(sess.confirmed_masks.keys())
         disk_mb = _dir_size_mb(sess.work_dir)
 
@@ -1713,7 +1776,7 @@ def undo_mask(sid: str, req: FrameActionReq):
             sess.birefnet_alpha_by_frame[f_idx] = prev_alpha
         else:
             sess.birefnet_alpha_by_frame.pop(f_idx, None)
-        _save_confirmed_mask(sess, f_idx, prev_mask, push_undo=False)
+        _save_confirmed_mask(sess, f_idx, prev_mask, push_undo=False, source=sess.keyframe_source.get(f_idx, "manual"))
         return {"ok": True, "confirmed_frames": sorted(sess.confirmed_masks.keys()), "keyframes": _keyframes(sess), "disk_mb": _dir_size_mb(sess.work_dir)}
 
 
@@ -1790,7 +1853,7 @@ def analyze_prompts(sid: str, req: AnalyzePromptsReq):
 def preview_composite(sid: str, req: PreviewReq):
     t0 = time.perf_counter()
     sess = STORE.get(sid)
-    with sess.lock:
+    with sess.lock, MATTE_MODEL_LOCK:
         src_rgb, comp_rgb, fg_rgb, alpha, scr_mask, auto_tracked = _compute_preview_bundle(sess, req)
 
     diag_label = DIAG_MAP.get(req.diag_mode, legacy_app.PREVIEW_DIAG_SPLIT)
@@ -1888,6 +1951,7 @@ class TrackReq(BaseModel):
     end: Optional[int] = None
     auto_detect_new: bool = True
     sample_step: int = Field(default=6, ge=1)
+    heal_keyframe_gaps: bool = False
 
 
 def _run_track_job(sess: SessionState, jid: str, req: TrackReq) -> None:
@@ -1895,6 +1959,10 @@ def _run_track_job(sess: SessionState, jid: str, req: TrackReq) -> None:
     stage_dir = sess.work_dir / ("track_stage_" + jid)
     try:
         with sess.lock:
+            if req.heal_keyframe_gaps:
+                job.update(message="Đang chữa khe nền keyframe...")
+                frames = sorted(k for k, p in sess.confirmed_masks.items() if p.is_file())
+                _heal_confirmed_keyframes(sess, frames)
             keyframes = {k: load_mask(p) for k, p in sess.confirmed_masks.items() if p.is_file()}
             existing = {i: p for i, p in enumerate(sess.tracked_masks) if p.is_file()}
             revision = sess.track_revision
@@ -1999,6 +2067,21 @@ def lock_keyframe(sid: str, req: FrameActionReq):
             raise HTTPException(status_code=400, detail="Frame chưa có mask hiển thị.")
         _save_confirmed_mask(sess, req.frame_idx, mask, source="manual")
         return {"ok": True, "confirmed_frames": sorted(sess.confirmed_masks), "keyframes": _keyframes(sess)}
+
+
+@router.post("/api/session/{sid}/keyframe/heal-gaps")
+def heal_gaps(sid: str, req: HealKeyframeGapsReq):
+    sess = STORE.get(sid)
+    with sess.lock:
+        if any(j.get("status") == "running" for j in (*sess.jobs.values(), *sess.track_jobs.values())):
+            raise HTTPException(status_code=409, detail="Đang render hoặc theo dõi; không thể chữa keyframe.")
+        frames = sorted(sess.confirmed_masks if req.frames is None else set(req.frames))
+        for f_idx in frames:
+            path = sess.confirmed_masks.get(f_idx)
+            if not 0 <= f_idx < len(sess.src_frames) or path is None or not path.is_file():
+                raise HTTPException(status_code=400, detail=f"Khung {f_idx} chưa có keyframe hợp lệ.")
+        healed = _heal_confirmed_keyframes(sess, frames)
+        return {"ok": True, "healed": healed, "keyframes": _keyframes(sess), "confirmed_frames": sorted(sess.confirmed_masks)}
 
 
 @router.post("/api/session/{sid}/render")

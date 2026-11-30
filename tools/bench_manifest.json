@@ -1,0 +1,12 @@
+{
+  "note": "Bo case cho matte bench. Duong dan tuong doi theo ROOT repo. gt_dir null = dung src/tracked_masks.",
+  "cases": [
+    {
+      "name": "e13237_170_260",
+      "src_session": "workspace/remote_sessions/e13237c250824fc2",
+      "frames": "170-260",
+      "gt_dir": null,
+      "out": "workspace/bench/e13237_170_260"
+    }
+  ]
+}
