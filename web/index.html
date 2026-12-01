@@ -497,12 +497,12 @@
               </label>
             </div>
             <label class="field" style="margin-top:8px">
-              <span>Độ phân giải nội bộ MatAnyone 2</span>
+              <span>Độ phân giải nội bộ MatAnyone 2 (chỉ là cỡ tính alpha — video xuất vẫn đủ độ phân giải gốc)</span>
               <select id="selMatRes">
-                <option value="480">480p — Siêu nhanh (~25–40s cho clip 12s)</option>
-                <option value="720" selected>720p — Cân bằng HD (Khuyên dùng, ~55–75s)</option>
-                <option value="1080">1080p — Chi tiết tối đa (Chậm hơn)</option>
-                <option value="-1">Full Gốc</option>
+                <option value="480">480p — VRAM ~1 GB · không nhanh hơn 720p, viền mềm hơn (chỉ dùng cho card yếu)</option>
+                <option value="720" selected>720p — VRAM ~3 GB · Khuyên dùng cho card 8 GB (đo: ~8 khung/s, clip 16s ≈ 1,5 phút tách alpha)</option>
+                <option value="1080">1080p — VRAM ~14 GB · cần card ≥16 GB; card 8 GB tự hạ 720p</option>
+                <option value="-1">Gốc — VRAM &gt;14 GB · cần card ≥16 GB; card 8 GB tự hạ 720p</option>
               </select>
             </label>
             <div class="check-grid">

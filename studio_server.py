@@ -13,6 +13,7 @@ import traceback
 import uuid
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from dataclasses import replace as dataclass_replace
 from pathlib import Path
@@ -55,6 +56,12 @@ from src.neural_matting import (
     run_birefnet_matting,
     run_matanyone2_video,
 )
+try:
+    from src.neural_matting import cap_cuda_memory_to_dedicated, uncap_cuda_memory
+except ImportError:
+    cap_cuda_memory_to_dedicated = lambda margin_mb=700: None
+    uncap_cuda_memory = lambda: None
+
 from src.relight_harmonizer import (
     RelightConfig,
     composite_with_relighting,
@@ -559,18 +566,56 @@ def _ensure_idle_watch() -> None:
         threading.Thread(target=_idle_watch_loop, daemon=True).start()
 
 
-def _lower_process_priority() -> None:
-    """Run below normal priority so a heavy render never makes the desktop stutter."""
-    if os.name != "nt" or os.environ.get("MATTING_PROCESS_PRIORITY", "below_normal").lower() == "normal":
+def _set_process_priority(level: str) -> None:
+    """Switch Windows process priority between active work and idle."""
+    if os.name != "nt":
+        return
+    if level == "below_normal" and os.environ.get("MATTING_PROCESS_PRIORITY", "below_normal").lower() == "normal":
         return
     try:
         import ctypes
 
-        BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+        priority_class = {"normal": 0x20, "below_normal": 0x4000}[level]
         k32 = _kernel32()
-        k32.SetPriorityClass(k32.GetCurrentProcess(), ctypes.c_uint32(BELOW_NORMAL_PRIORITY_CLASS))
+        k32.SetPriorityClass(k32.GetCurrentProcess(), ctypes.c_uint32(priority_class))
     except Exception:
         pass
+
+
+@contextmanager
+def _heavy_job():
+    try:
+        _set_process_priority("normal")
+    except Exception:
+        pass
+    try:
+        cap_cuda_memory_to_dedicated()
+    except Exception:
+        pass
+    try:
+        yield
+    finally:
+        # Hand the machine back only when no other render/track job (any session) still needs it.
+        try:
+            others_running = _any_job_running()
+        except Exception:
+            others_running = True
+        if not others_running:
+            for release in (
+                uncap_cuda_memory,
+                release_neural_models,
+                release_sam2_cache,
+                clear_vram,
+                _trim_process_working_set,
+            ):
+                try:
+                    release()
+                except Exception:
+                    pass
+            try:
+                _set_process_priority("below_normal")
+            except Exception:
+                pass
 
 
 def _ensure_reaper() -> None:
@@ -1253,410 +1298,434 @@ def _compute_preview_bundle(sess: SessionState, req: PreviewReq) -> Tuple[np.nda
     return bundle
 
 
-def _run_render_job(sess: SessionState, job_id: str, req: RenderReq) -> None:
-    job = sess.jobs[job_id]
-    try:
-        with sess.lock:
-            src_frames = list(sess.src_frames)
-            bg_frames = list(sess.bg_frames)
-            confirmed = {int(k): load_mask(v) for k, v in sess.confirmed_masks.items() if v.is_file()}
-            src_fps = float(sess.fps or 30.0)
-            bg_fps = float(sess.bg_fps or src_fps)
-            w, h = int(sess.width), int(sess.height)
-            src_media = sess.src_media
-            bg_media = sess.bg_media
-            tracked_paths = list(sess.tracked_masks)
-            track_stale = bool(sess.track_stale_frames)
-            work = sess.work_dir
-            # Free preview RAM caches before heavy MatAnyone 2 / GPU render so virtual memory stays lean
-            sess.matte_cache.clear()
-            sess.bg_cache.clear()
-            sess.comp_cache.clear()
-            sess.preview_auto_cache.clear()
-        import gc
-        gc.collect()
+def _matte_with_vram_fallback(run_fn, requested_size: int, on_step_down):
+    effective_size = requested_size if requested_size > 0 else 10**9
+    sizes = [requested_size] + [size for size in (1080, 720, 480) if size < effective_size]
+    for size, next_size in zip(sizes, sizes[1:]):
+        try:
+            return run_fn(size), size
+        except (torch.cuda.OutOfMemoryError, RuntimeError) as exc:
+            if not isinstance(exc, torch.cuda.OutOfMemoryError) and "out of memory" not in str(exc).lower():
+                raise
+
+        # Leave the exception handler before freeing VRAM so its traceback releases failed tensors.
+        release_neural_models()
         clear_vram()
+        on_step_down(size, next_size)
 
-        n_src = len(src_frames)
-        if n_src == 0:
-            raise RuntimeError("Không có khung hình nguồn để xuất.")
+    return run_fn(sizes[-1]), sizes[-1]
 
-        engine_label = _resolve_engine_label(req.matting_engine)
-        ai_on = legacy_app._is_ai_engine(engine_label)
 
-        job.update(progress=0.05, message="Đang khởi tạo keyframe tách nền...")
-        if not confirmed:
-            bgr0 = _load_bgr(src_frames[0])
-            alpha0 = run_birefnet_matting(bgr0, max_size=1024)
-            m0 = (alpha0 >= 0.45).astype(np.uint8)
-            sess.birefnet_alpha_by_frame[0] = alpha0
-            p0 = _save_confirmed_mask(sess, 0, m0, push_undo=False)
-            confirmed[0] = load_mask(p0)
-
-        if n_src > 1 and (track_stale or len(tracked_paths) != n_src or not all(p.is_file() for p in tracked_paths)):
-            job.update(progress=0.08, message="Đang chạy SAM 2.1 theo các keyframe...")
-            result = track_with_keyframes(work / "src_frames", work / "tracked_masks", confirmed,
-                existing={i: p for i, p in enumerate(tracked_paths) if p.is_file()},
-                progress_cb=lambda frac, msg: job.update(progress=0.08 + 0.20 * float(frac), message=msg))
+def _run_render_job(sess: SessionState, job_id: str, req: RenderReq) -> None:
+    with _heavy_job():
+        job = sess.jobs[job_id]
+        try:
             with sess.lock:
-                for idx, mask in result.auto_keyframes.items():
-                    _save_confirmed_mask(sess, idx, mask, push_undo=False, source="auto")
-                    confirmed[idx] = mask
-                sess.tracked_masks = [result.mask_paths[i] for i in range(n_src)]
-                sess.track_flags = result.flags
-                sess.track_stale_frames.clear()
-                STORE.save_meta(sess)
+                src_frames = list(sess.src_frames)
+                bg_frames = list(sess.bg_frames)
+                confirmed = {int(k): load_mask(v) for k, v in sess.confirmed_masks.items() if v.is_file()}
+                src_fps = float(sess.fps or 30.0)
+                bg_fps = float(sess.bg_fps or src_fps)
+                w, h = int(sess.width), int(sess.height)
+                src_media = sess.src_media
+                bg_media = sess.bg_media
                 tracked_paths = list(sess.tracked_masks)
+                track_stale = bool(sess.track_stale_frames)
+                work = sess.work_dir
+                # Free preview RAM caches before heavy MatAnyone 2 / GPU render so virtual memory stays lean
+                sess.matte_cache.clear()
+                sess.bg_cache.clear()
+                sess.comp_cache.clear()
+                sess.preview_auto_cache.clear()
+            import gc
+            gc.collect()
+            clear_vram()
 
-        def _render_video_alpha(keyframes: Dict[int, np.ndarray], progress_cb=None) -> List[Path]:
-            output_dir = work / "matanyone2_alpha"
-            if USE_MATTE_ENGINE_V2:
-                alpha_paths = guided_video_matte(
-                    src_frames, tracked_paths, keyframes, output_dir,
-                    max_internal_size=int(req.matanyone_max_size), progress_cb=progress_cb)
-            else:
-                alpha_paths = [Path(p) for p in run_matanyone2_video(
-                    src_frames, keyframes, output_dir,
-                    max_internal_size=int(req.matanyone_max_size), progress_cb=progress_cb)]
+            n_src = len(src_frames)
+            if n_src == 0:
+                raise RuntimeError("Không có khung hình nguồn để xuất.")
 
-            for alpha_path, mask_path in zip(alpha_paths, tracked_paths, strict=True):
-                alpha = load_alpha(alpha_path)
-                mask = cv2.imread(str(mask_path), cv2.IMREAD_GRAYSCALE)
-                if mask is None:
-                    raise FileNotFoundError(f"Mask not found: {mask_path}")
-                corrected = cap_alpha_to_tracked_mask(apply_tracked_foreground_floor(alpha, mask), mask)
-                if not np.array_equal(corrected, alpha):
-                    encoded = np.rint(corrected * 255).astype(np.uint8)
-                    if not cv2.imwrite(str(alpha_path), encoded, [cv2.IMWRITE_PNG_COMPRESSION, 1]):
-                        raise OSError(f"Cannot write alpha: {alpha_path}")
-            return alpha_paths
+            engine_label = _resolve_engine_label(req.matting_engine)
+            ai_on = legacy_app._is_ai_engine(engine_label)
 
-        if n_src > 1 and req.matting_engine == "matanyone2":
-            job.update(progress=0.28, message="Đang chạy MatAnyone 2 GPU Video Matting...")
-            _ma_progress = lambda done, tot: job.update(
-                progress=0.28 + 0.17 * (done / max(tot, 1)),
-                message=f"MatAnyone 2 GPU: {done}/{tot} frames...")
-            alpha_or_mask_paths = _render_video_alpha(confirmed, progress_cb=_ma_progress)
-            is_alpha_stream = True
-        elif n_src == 1:
-            alpha_or_mask_paths = [sess.confirmed_masks[next(iter(sess.confirmed_masks))]]
-            is_alpha_stream = False
-        else:
-            alpha_or_mask_paths = tracked_paths
-            is_alpha_stream = False
+            job.update(progress=0.05, message="Đang khởi tạo keyframe tách nền...")
+            if not confirmed:
+                bgr0 = _load_bgr(src_frames[0])
+                alpha0 = run_birefnet_matting(bgr0, max_size=1024)
+                m0 = (alpha0 >= 0.45).astype(np.uint8)
+                sess.birefnet_alpha_by_frame[0] = alpha0
+                p0 = _save_confirmed_mask(sess, 0, m0, push_undo=False)
+                confirmed[0] = load_mask(p0)
 
-        # Stratified Multi-Model QA Audit & Closed-Loop Auto-Healing (catches entering 2nd hands & dropouts!)
-        qa_report: Optional[Dict[str, Any]] = None
-        if n_src > 2 and bool(req.auto_qa_heal):
-            def _repropagate_healed(healed_kfs: Dict[int, np.ndarray]) -> None:
-                nonlocal tracked_paths
-                if not healed_kfs:
-                    return
-                merged_kfs = {**healed_kfs, **confirmed}
-                result = track_with_keyframes(work / "src_frames", work / "tracked_masks", merged_kfs,
-                    existing={i: p for i, p in enumerate(tracked_paths)}, auto_detect_new=False)
-                tracked_paths = [result.mask_paths[i] for i in range(n_src)]
-                if is_alpha_stream:
-                    alpha_or_mask_paths[:] = _render_video_alpha(merged_kfs)
-                else:
-                    alpha_or_mask_paths[:] = tracked_paths
+            if n_src > 1 and (track_stale or len(tracked_paths) != n_src or not all(p.is_file() for p in tracked_paths)):
+                job.update(progress=0.08, message="Đang chạy SAM 2.1 theo các keyframe...")
+                result = track_with_keyframes(work / "src_frames", work / "tracked_masks", confirmed,
+                    existing={i: p for i, p in enumerate(tracked_paths) if p.is_file()},
+                    progress_cb=lambda frac, msg: job.update(progress=0.08 + 0.20 * float(frac), message=msg))
                 with sess.lock:
-                    sess.tracked_masks = list(tracked_paths)
-                    sess.track_flags.update(result.flags)
-                    sess.matte_cache.clear()
-                    sess.comp_cache.clear()
-                    sess.preview_auto_cache.clear()
+                    for idx, mask in result.auto_keyframes.items():
+                        _save_confirmed_mask(sess, idx, mask, push_undo=False, source="auto")
+                        confirmed[idx] = mask
+                    sess.tracked_masks = [result.mask_paths[i] for i in range(n_src)]
+                    sess.track_flags = result.flags
+                    sess.track_stale_frames.clear()
                     STORE.save_meta(sess)
+                    tracked_paths = list(sess.tracked_masks)
 
-            dynamic_max_samples = min(44, max(20, n_src // 24))
-            qa_report = audit_and_heal_video_mattes(
-                src_frames,
-                alpha_or_mask_paths,
-                is_alpha_stream=is_alpha_stream,
-                sample_ratio=float(np.clip(req.qa_sample_pct, 0.05, 0.25)),
-                min_samples=min(4, n_src),
-                max_samples=dynamic_max_samples,
-                use_birefnet_crosscheck=ai_on,
-                heal_repropagate_cb=_repropagate_healed,
-                progress_cb=lambda frac, msg: job.update(
-                    progress=0.45 + 0.05 * float(frac),
-                    message=msg,
-                ),
-                confirmed_frame_indices=set(confirmed.keys()),
-                tracked_mask_paths=list(tracked_paths),
-            )
-            job["qa_report"] = qa_report
+            requested_size = int(req.matanyone_max_size)
 
-        # Camera tracking if requested and multiple frames exist
-        cam_transforms = None
-        v2v_transforms = None
-        if bg_frames and n_src > 1:
-            if "Camera Motion Lock" in req.tracking_mode:
-                job.update(progress=0.46, message="Đang trích xuất chuyển động Camera gốc...")
-                cam_transforms = smooth_transforms(estimate_source_camera_trajectory(src_frames, alpha_or_mask_paths))
-            elif "Flow V2V" in req.tracking_mode and len(bg_frames) >= n_src:
-                job.update(progress=0.46, message="Đang đồng bộ không gian Flow V2V...")
-                v2v_transforms = smooth_transforms(
-                    [estimate_pair_similarity(_load_bgr(src_frames[t]), _load_bgr(bg_frames[t % len(bg_frames)]), load_mask(alpha_or_mask_paths[t])) for t in range(n_src)]
-                )
+            def _on_matanyone_step_down(a: int, b: int) -> None:
+                job.update(message=f"VRAM không đủ cho {a}p, tự hạ xuống {b}p để không tràn sang RAM máy...")
 
-        # Sequential temporal alpha stabilization
-        job.update(progress=0.50, message="Đang ổn định Alpha Matte theo thời gian...")
-        mcfg = legacy_app._resolve_matting_cfg(
-            engine_label,
-            int(req.trimap_radius),
-            int(req.guided_radius),
-            float(req.decont_strength),
-            bool(req.despill_green),
-            0,
-            bool(req.use_pymatting_fg),
-            bool(req.pass2_legacy),
-        )
-        rcfg = RelightConfig(
-            ambient_color_strength=float(req.ambient_color_strength),
-            directional_light_strength=float(req.directional_light_strength),
-            light_wrap_Radius=int(req.light_wrap_radius),
-            light_wrap_strength=float(req.light_wrap_strength),
-            protect_emissive_screen=bool(req.protect_screen),
-            screen_glare_opacity=float(req.screen_glare),
-            grain_match=float(req.grain_match),
-            bg_defocus_sigma=float(req.bg_defocus),
-            clean_ai_ghost=bool(req.clean_ai_ghost),
-            pass3_aa_and_restore=bool(req.pass2_legacy) if ai_on else True,
-            linear_compositing=bool(req.linear_compositing),
-            edge_blur_match=float(req.edge_blur_match),
-            black_point_match=float(req.black_point_match),
-            bg_match_source_strength=float(req.bg_match_source),
-            bg_brightness=float(req.bg_brightness),
-            bg_contrast=float(req.bg_contrast),
-            bg_saturation=float(req.bg_saturation),
-            bg_temperature=float(req.bg_temperature),
-            bg_tint=float(req.bg_tint),
-            unified_harmonize_strength=float(req.unified_harmonize),
-            contour_relight_strength=float(req.contour_relight),
-            contour_relight_radius=int(req.contour_relight_radius),
-            sharpness_match_strength=float(req.sharpness_match),
-        )
+            def _render_video_alpha(keyframes: Dict[int, np.ndarray], progress_cb=None) -> List[Path]:
+                output_dir = work / "matanyone2_alpha"
 
-        job.update(progress=0.52, message="Đang bóc màu viền GPU, ghép ánh sáng 3D & nén NVENC H.264...")
-        audio_src = (
-            src_media
-            if (req.audio_choice == "source" and not sess.src_is_image)
-            else (bg_media if (req.audio_choice == "background" and not sess.bg_is_image) else None)
-        )
-        out_mp4 = work / "AGY_TachNen_Final.mp4"
+                def _run_matte(size: int) -> List[Path]:
+                    if USE_MATTE_ENGINE_V2:
+                        return guided_video_matte(
+                            src_frames, tracked_paths, keyframes, output_dir,
+                            max_internal_size=size, progress_cb=progress_cb)
+                    return [Path(p) for p in run_matanyone2_video(
+                        src_frames, keyframes, output_dir,
+                        max_internal_size=size, progress_cb=progress_cb)]
 
-        # Detect green-screen backdrop ONCE on representative keyframes instead of repeating per frame
-        # (saves ~23 seconds on a 1,000-frame video!).
-        scene_is_green = bool(req.despill_green)
-        if not scene_is_green and float(req.decont_strength) > 0.05:
-            probe_ids = sorted({0, n_src // 2})
-            for pid in probe_ids:
-                p_bgr = _load_bgr(src_frames[pid])
-                p_alp = (
-                    load_alpha(alpha_or_mask_paths[pid])
-                    if is_alpha_stream
-                    else load_mask(alpha_or_mask_paths[pid]).astype(np.float32)
-                )
-                if is_green_screen_scene(p_bgr, p_alp):
-                    scene_is_green = True
-                    break
+                alpha_paths, used_size = _matte_with_vram_fallback(
+                    _run_matte, requested_size, _on_matanyone_step_down)
+                job["matanyone_size_used"] = used_size
 
-        # Temporally smoothed scene illuminants (source scene white & new background white) per frame
-        scene_whites_by_frame = [
-            _smoothed_scene_whites(sess, t, float(req.bg_scale), float(req.bg_offset_x), float(req.bg_offset_y))
-            for t in range(n_src)
-        ]
+                for alpha_path, mask_path in zip(alpha_paths, tracked_paths, strict=True):
+                    alpha = load_alpha(alpha_path)
+                    mask = cv2.imread(str(mask_path), cv2.IMREAD_GRAYSCALE)
+                    if mask is None:
+                        raise FileNotFoundError(f"Mask not found: {mask_path}")
+                    corrected = cap_alpha_to_tracked_mask(apply_tracked_foreground_floor(alpha, mask), mask)
+                    if not np.array_equal(corrected, alpha):
+                        encoded = np.rint(corrected * 255).astype(np.uint8)
+                        if not cv2.imwrite(str(alpha_path), encoded, [cv2.IMWRITE_PNG_COMPRESSION, 1]):
+                            raise OSError(f"Cannot write alpha: {alpha_path}")
+                return alpha_paths
 
-        # Cache static single-image BG once so zero redundant disk reads/warps happen across frames
-        static_bg_transformed: Optional[np.ndarray] = None
-        if len(bg_frames) == 1:
-            static_bg_transformed = transform_background_frame(
-                _load_bgr(bg_frames[0]),
-                w,
-                h,
-                scale=float(req.bg_scale),
-                offset_x=float(req.bg_offset_x),
-                offset_y=float(req.bg_offset_y),
-            )
-
-        def _render_frame(
-            t: int,
-            src_bgr: np.ndarray,
-            alpha_t: np.ndarray,
-            fg_clean_opt: Optional[np.ndarray],
-        ) -> np.ndarray:
-            fg_clean = fg_clean_opt
-            if fg_clean is None:
-                fg_clean = (
-                    estimate_foreground_pymatting(
-                        src_bgr,
-                        alpha_t,
-                        strength=float(req.decont_strength),
-                        despill_green=scene_is_green,
-                    )
-                    if req.use_pymatting_fg
-                    else src_bgr
-                )
-
-            if not bg_frames:
-                bg_bgr = cv2.GaussianBlur(src_bgr, (0, 0), 22.0)
-                if abs(float(req.bg_scale) - 1.0) > 1e-3 or abs(float(req.bg_offset_x)) > 1e-3 or abs(float(req.bg_offset_y)) > 1e-3:
-                    bg_bgr = transform_background_frame(
-                        bg_bgr,
-                        w,
-                        h,
-                        scale=float(req.bg_scale),
-                        offset_x=float(req.bg_offset_x),
-                        offset_y=float(req.bg_offset_y),
-                    )
+            if n_src > 1 and req.matting_engine == "matanyone2":
+                job.update(progress=0.28, message="Đang chạy MatAnyone 2 GPU Video Matting...")
+                _ma_progress = lambda done, tot: job.update(
+                    progress=0.28 + 0.17 * (done / max(tot, 1)),
+                    message=f"MatAnyone 2 GPU: {done}/{tot} frames...")
+                alpha_or_mask_paths = _render_video_alpha(confirmed, progress_cb=_ma_progress)
+                is_alpha_stream = True
+            elif n_src == 1:
+                alpha_or_mask_paths = [sess.confirmed_masks[next(iter(sess.confirmed_masks))]]
+                is_alpha_stream = False
             else:
-                if static_bg_transformed is not None:
-                    bg_bgr = static_bg_transformed
-                else:
-                    mapped = int(round(t * (bg_fps / max(src_fps, 1.0))))
-                    t_bg = mapped % len(bg_frames)
-                    bg_bgr = transform_background_frame(
-                        _load_bgr(bg_frames[t_bg]),
-                        w,
-                        h,
-                        scale=float(req.bg_scale),
-                        offset_x=float(req.bg_offset_x),
-                        offset_y=float(req.bg_offset_y),
-                    )
-                if cam_transforms is not None and t < len(cam_transforms):
-                    bg_bgr = warp_bg_with_camera_motion(bg_bgr, cam_transforms[t], (w, h))
-                elif v2v_transforms is not None and t < len(v2v_transforms):
-                    bg_bgr, _ = warp_ai_frame(bg_bgr, v2v_transforms[t].to_matrix(), (w, h))
+                alpha_or_mask_paths = tracked_paths
+                is_alpha_stream = False
 
-            scene_src_w, scene_bg_w = scene_whites_by_frame[t] if t < len(scene_whites_by_frame) else (None, None)
-            return composite_with_relighting(
-                fg_clean_bgr=fg_clean,
-                alpha=alpha_t,
-                new_bg_bgr=bg_bgr,
-                src_full_bgr=src_bgr,
-                cfg=dataclass_replace(
-                    rcfg,
-                    scene_src_white_rgb=scene_src_w,
-                    scene_bg_white_rgb=scene_bg_w,
-                    scene_whites_fixed=True,
-                ),
-                frame_idx=t,
+            # Stratified Multi-Model QA Audit & Closed-Loop Auto-Healing (catches entering 2nd hands & dropouts!)
+            qa_report: Optional[Dict[str, Any]] = None
+            if n_src > 2 and bool(req.auto_qa_heal):
+                def _repropagate_healed(healed_kfs: Dict[int, np.ndarray]) -> None:
+                    nonlocal tracked_paths
+                    if not healed_kfs:
+                        return
+                    merged_kfs = {**healed_kfs, **confirmed}
+                    result = track_with_keyframes(work / "src_frames", work / "tracked_masks", merged_kfs,
+                        existing={i: p for i, p in enumerate(tracked_paths)}, auto_detect_new=False)
+                    tracked_paths = [result.mask_paths[i] for i in range(n_src)]
+                    if is_alpha_stream:
+                        alpha_or_mask_paths[:] = _render_video_alpha(merged_kfs)
+                    else:
+                        alpha_or_mask_paths[:] = tracked_paths
+                    with sess.lock:
+                        sess.tracked_masks = list(tracked_paths)
+                        sess.track_flags.update(result.flags)
+                        sess.matte_cache.clear()
+                        sess.comp_cache.clear()
+                        sess.preview_auto_cache.clear()
+                        STORE.save_meta(sess)
+
+                dynamic_max_samples = min(44, max(20, n_src // 24))
+                qa_report = audit_and_heal_video_mattes(
+                    src_frames,
+                    alpha_or_mask_paths,
+                    is_alpha_stream=is_alpha_stream,
+                    sample_ratio=float(np.clip(req.qa_sample_pct, 0.05, 0.25)),
+                    min_samples=min(4, n_src),
+                    max_samples=dynamic_max_samples,
+                    use_birefnet_crosscheck=ai_on,
+                    heal_repropagate_cb=_repropagate_healed,
+                    progress_cb=lambda frac, msg: job.update(
+                        progress=0.45 + 0.05 * float(frac),
+                        message=msg,
+                    ),
+                    confirmed_frame_indices=set(confirmed.keys()),
+                    tracked_mask_paths=list(tracked_paths),
+                )
+                job["qa_report"] = qa_report
+
+            # Camera tracking if requested and multiple frames exist
+            cam_transforms = None
+            v2v_transforms = None
+            if bg_frames and n_src > 1:
+                if "Camera Motion Lock" in req.tracking_mode:
+                    job.update(progress=0.46, message="Đang trích xuất chuyển động Camera gốc...")
+                    cam_transforms = smooth_transforms(estimate_source_camera_trajectory(src_frames, alpha_or_mask_paths))
+                elif "Flow V2V" in req.tracking_mode and len(bg_frames) >= n_src:
+                    job.update(progress=0.46, message="Đang đồng bộ không gian Flow V2V...")
+                    v2v_transforms = smooth_transforms(
+                        [estimate_pair_similarity(_load_bgr(src_frames[t]), _load_bgr(bg_frames[t % len(bg_frames)]), load_mask(alpha_or_mask_paths[t])) for t in range(n_src)]
+                    )
+
+            # Sequential temporal alpha stabilization
+            job.update(progress=0.50, message="Đang ổn định Alpha Matte theo thời gian...")
+            mcfg = legacy_app._resolve_matting_cfg(
+                engine_label,
+                int(req.trimap_radius),
+                int(req.guided_radius),
+                float(req.decont_strength),
+                bool(req.despill_green),
+                0,
+                bool(req.use_pymatting_fg),
+                bool(req.pass2_legacy),
+            )
+            rcfg = RelightConfig(
+                ambient_color_strength=float(req.ambient_color_strength),
+                directional_light_strength=float(req.directional_light_strength),
+                light_wrap_Radius=int(req.light_wrap_radius),
+                light_wrap_strength=float(req.light_wrap_strength),
+                protect_emissive_screen=bool(req.protect_screen),
+                screen_glare_opacity=float(req.screen_glare),
+                grain_match=float(req.grain_match),
+                bg_defocus_sigma=float(req.bg_defocus),
+                clean_ai_ghost=bool(req.clean_ai_ghost),
+                pass3_aa_and_restore=bool(req.pass2_legacy) if ai_on else True,
+                linear_compositing=bool(req.linear_compositing),
+                edge_blur_match=float(req.edge_blur_match),
+                black_point_match=float(req.black_point_match),
+                bg_match_source_strength=float(req.bg_match_source),
+                bg_brightness=float(req.bg_brightness),
+                bg_contrast=float(req.bg_contrast),
+                bg_saturation=float(req.bg_saturation),
+                bg_temperature=float(req.bg_temperature),
+                bg_tint=float(req.bg_tint),
+                unified_harmonize_strength=float(req.unified_harmonize),
+                contour_relight_strength=float(req.contour_relight),
+                contour_relight_radius=int(req.contour_relight_radius),
+                sharpness_match_strength=float(req.sharpness_match),
             )
 
-        # Keep worker count balanced (4 threads) to avoid OpenCV/CUDA oversubscription while keeping GPU saturated
-        workers = 4 if torch.cuda.is_available() else min(8, max(4, os.cpu_count() or 4))
-        max_in_flight = workers * 2
-        in_flight: deque = deque()
-        written_count = 0
-        prev_alpha = None
-        prev_src = None
+            job.update(progress=0.52, message="Đang bóc màu viền GPU, ghép ánh sáng 3D & nén NVENC H.264...")
+            audio_src = (
+                src_media
+                if (req.audio_choice == "source" and not sess.src_is_image)
+                else (bg_media if (req.audio_choice == "background" and not sess.bg_is_image) else None)
+            )
+            out_mp4 = work / "AGY_TachNen_Final.mp4"
 
-        def _load_src_and_matte(idx_t: int) -> Tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
-            sb = _load_bgr(src_frames[idx_t])
-            if is_alpha_stream:
-                return sb, load_alpha(alpha_or_mask_paths[idx_t]), None
-            if idx_t in sess.birefnet_alpha_by_frame and req.matting_engine in ("birefnet", "matanyone2"):
-                return sb, sess.birefnet_alpha_by_frame[idx_t], None
-            return sb, None, load_mask(alpha_or_mask_paths[idx_t])
-
-        with (
-            VideoPipeEncoder(out_mp4, w, h, fps=src_fps, audio_source_path=audio_src, prefer_nvenc=True) as enc,
-            ThreadPoolExecutor(max_workers=2) as io_ex,
-            ThreadPoolExecutor(max_workers=workers) as ex,
-        ):
-            prefetch_io: deque = deque()
-            for pre_t in range(min(4, n_src)):
-                prefetch_io.append(io_ex.submit(_load_src_and_matte, pre_t))
-            next_io_t = min(4, n_src)
-
-            for t in range(n_src):
-                src_bgr, loaded_alpha, loaded_mask = prefetch_io.popleft().result()
-                if next_io_t < n_src:
-                    prefetch_io.append(io_ex.submit(_load_src_and_matte, next_io_t))
-                    next_io_t += 1
-
-                raw_fg_opt: Optional[np.ndarray] = None
-                if loaded_alpha is not None:
-                    alpha_t = loaded_alpha
-                else:
-                    assert loaded_mask is not None
-                    mres = extract_pixel_accurate_matte(src_bgr, loaded_mask, mcfg)
-                    alpha_t = mres.alpha
-                    raw_fg_opt = mres.fg_clean_bgr
-
-                needs_edge_refine = (
-                    float(req.edge_preserve) > 0.01
-                    or int(req.guided_radius) > 0
-                    or abs(float(req.erode_dilate)) >= 0.05
-                    or float(req.edge_blur_match) > 0.05
-                )
-                if needs_edge_refine:
-                    alpha_t = refine_alpha_edge_controls(
-                        src_bgr,
-                        alpha_t,
-                        erode_dilate=float(req.erode_dilate),
-                        guided_radius=int(req.guided_radius),
-                        trimap_radius=int(req.trimap_radius),
-                        edge_preserve=float(req.edge_preserve),
-                        edge_feather=float(req.edge_blur_match),
+            # Detect green-screen backdrop ONCE on representative keyframes instead of repeating per frame
+            # (saves ~23 seconds on a 1,000-frame video!).
+            scene_is_green = bool(req.despill_green)
+            if not scene_is_green and float(req.decont_strength) > 0.05:
+                probe_ids = sorted({0, n_src // 2})
+                for pid in probe_ids:
+                    p_bgr = _load_bgr(src_frames[pid])
+                    p_alp = (
+                        load_alpha(alpha_or_mask_paths[pid])
+                        if is_alpha_stream
+                        else load_mask(alpha_or_mask_paths[pid]).astype(np.float32)
                     )
-                if raw_fg_opt is not None and (needs_edge_refine or (scene_is_green and not req.despill_green)):
-                    raw_fg_opt = None
+                    if is_green_screen_scene(p_bgr, p_alp):
+                        scene_is_green = True
+                        break
 
-                alpha_stable = alpha_t if is_alpha_stream else stabilize_alpha_temporal(
-                    alpha_t,
-                    prev_alpha,
-                    src_bgr,
-                    prev_src,
-                    temporal_weight=0.35,
+            # Temporally smoothed scene illuminants (source scene white & new background white) per frame
+            scene_whites_by_frame = [
+                _smoothed_scene_whites(sess, t, float(req.bg_scale), float(req.bg_offset_x), float(req.bg_offset_y))
+                for t in range(n_src)
+            ]
+
+            # Cache static single-image BG once so zero redundant disk reads/warps happen across frames
+            static_bg_transformed: Optional[np.ndarray] = None
+            if len(bg_frames) == 1:
+                static_bg_transformed = transform_background_frame(
+                    _load_bgr(bg_frames[0]),
+                    w,
+                    h,
+                    scale=float(req.bg_scale),
+                    offset_x=float(req.bg_offset_x),
+                    offset_y=float(req.bg_offset_y),
                 )
-                prev_alpha = alpha_stable
-                prev_src = src_bgr
 
-                in_flight.append(ex.submit(_render_frame, t, src_bgr, alpha_stable, raw_fg_opt))
-                if len(in_flight) >= max_in_flight:
+            def _render_frame(
+                t: int,
+                src_bgr: np.ndarray,
+                alpha_t: np.ndarray,
+                fg_clean_opt: Optional[np.ndarray],
+            ) -> np.ndarray:
+                fg_clean = fg_clean_opt
+                if fg_clean is None:
+                    fg_clean = (
+                        estimate_foreground_pymatting(
+                            src_bgr,
+                            alpha_t,
+                            strength=float(req.decont_strength),
+                            despill_green=scene_is_green,
+                        )
+                        if req.use_pymatting_fg
+                        else src_bgr
+                    )
+
+                if not bg_frames:
+                    bg_bgr = cv2.GaussianBlur(src_bgr, (0, 0), 22.0)
+                    if abs(float(req.bg_scale) - 1.0) > 1e-3 or abs(float(req.bg_offset_x)) > 1e-3 or abs(float(req.bg_offset_y)) > 1e-3:
+                        bg_bgr = transform_background_frame(
+                            bg_bgr,
+                            w,
+                            h,
+                            scale=float(req.bg_scale),
+                            offset_x=float(req.bg_offset_x),
+                            offset_y=float(req.bg_offset_y),
+                        )
+                else:
+                    if static_bg_transformed is not None:
+                        bg_bgr = static_bg_transformed
+                    else:
+                        mapped = int(round(t * (bg_fps / max(src_fps, 1.0))))
+                        t_bg = mapped % len(bg_frames)
+                        bg_bgr = transform_background_frame(
+                            _load_bgr(bg_frames[t_bg]),
+                            w,
+                            h,
+                            scale=float(req.bg_scale),
+                            offset_x=float(req.bg_offset_x),
+                            offset_y=float(req.bg_offset_y),
+                        )
+                    if cam_transforms is not None and t < len(cam_transforms):
+                        bg_bgr = warp_bg_with_camera_motion(bg_bgr, cam_transforms[t], (w, h))
+                    elif v2v_transforms is not None and t < len(v2v_transforms):
+                        bg_bgr, _ = warp_ai_frame(bg_bgr, v2v_transforms[t].to_matrix(), (w, h))
+
+                scene_src_w, scene_bg_w = scene_whites_by_frame[t] if t < len(scene_whites_by_frame) else (None, None)
+                return composite_with_relighting(
+                    fg_clean_bgr=fg_clean,
+                    alpha=alpha_t,
+                    new_bg_bgr=bg_bgr,
+                    src_full_bgr=src_bgr,
+                    cfg=dataclass_replace(
+                        rcfg,
+                        scene_src_white_rgb=scene_src_w,
+                        scene_bg_white_rgb=scene_bg_w,
+                        scene_whites_fixed=True,
+                    ),
+                    frame_idx=t,
+                )
+
+            # Keep worker count balanced (4 threads) to avoid OpenCV/CUDA oversubscription while keeping GPU saturated
+            workers = 4 if torch.cuda.is_available() else min(8, max(4, os.cpu_count() or 4))
+            max_in_flight = workers * 2
+            in_flight: deque = deque()
+            written_count = 0
+            prev_alpha = None
+            prev_src = None
+
+            def _load_src_and_matte(idx_t: int) -> Tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
+                sb = _load_bgr(src_frames[idx_t])
+                if is_alpha_stream:
+                    return sb, load_alpha(alpha_or_mask_paths[idx_t]), None
+                if idx_t in sess.birefnet_alpha_by_frame and req.matting_engine in ("birefnet", "matanyone2"):
+                    return sb, sess.birefnet_alpha_by_frame[idx_t], None
+                return sb, None, load_mask(alpha_or_mask_paths[idx_t])
+
+            with (
+                VideoPipeEncoder(out_mp4, w, h, fps=src_fps, audio_source_path=audio_src, prefer_nvenc=True) as enc,
+                ThreadPoolExecutor(max_workers=2) as io_ex,
+                ThreadPoolExecutor(max_workers=workers) as ex,
+            ):
+                prefetch_io: deque = deque()
+                for pre_t in range(min(4, n_src)):
+                    prefetch_io.append(io_ex.submit(_load_src_and_matte, pre_t))
+                next_io_t = min(4, n_src)
+
+                for t in range(n_src):
+                    src_bgr, loaded_alpha, loaded_mask = prefetch_io.popleft().result()
+                    if next_io_t < n_src:
+                        prefetch_io.append(io_ex.submit(_load_src_and_matte, next_io_t))
+                        next_io_t += 1
+
+                    raw_fg_opt: Optional[np.ndarray] = None
+                    if loaded_alpha is not None:
+                        alpha_t = loaded_alpha
+                    else:
+                        assert loaded_mask is not None
+                        mres = extract_pixel_accurate_matte(src_bgr, loaded_mask, mcfg)
+                        alpha_t = mres.alpha
+                        raw_fg_opt = mres.fg_clean_bgr
+
+                    needs_edge_refine = (
+                        float(req.edge_preserve) > 0.01
+                        or int(req.guided_radius) > 0
+                        or abs(float(req.erode_dilate)) >= 0.05
+                        or float(req.edge_blur_match) > 0.05
+                    )
+                    if needs_edge_refine:
+                        alpha_t = refine_alpha_edge_controls(
+                            src_bgr,
+                            alpha_t,
+                            erode_dilate=float(req.erode_dilate),
+                            guided_radius=int(req.guided_radius),
+                            trimap_radius=int(req.trimap_radius),
+                            edge_preserve=float(req.edge_preserve),
+                            edge_feather=float(req.edge_blur_match),
+                        )
+                    if raw_fg_opt is not None and (needs_edge_refine or (scene_is_green and not req.despill_green)):
+                        raw_fg_opt = None
+
+                    alpha_stable = alpha_t if is_alpha_stream else stabilize_alpha_temporal(
+                        alpha_t,
+                        prev_alpha,
+                        src_bgr,
+                        prev_src,
+                        temporal_weight=0.35,
+                    )
+                    prev_alpha = alpha_stable
+                    prev_src = src_bgr
+
+                    in_flight.append(ex.submit(_render_frame, t, src_bgr, alpha_stable, raw_fg_opt))
+                    if len(in_flight) >= max_in_flight:
+                        enc.write(in_flight.popleft().result())
+                        written_count += 1
+                        if written_count % 8 == 0:
+                            job.update(
+                                progress=0.52 + 0.43 * (written_count / max(n_src, 1)),
+                                message=f"Đang xử lý & xuất video GPU: {written_count}/{n_src} frames...",
+                            )
+
+                while in_flight:
                     enc.write(in_flight.popleft().result())
                     written_count += 1
-                    if written_count % 8 == 0:
+                    if written_count % 8 == 0 or written_count == n_src:
                         job.update(
                             progress=0.52 + 0.43 * (written_count / max(n_src, 1)),
                             message=f"Đang xử lý & xuất video GPU: {written_count}/{n_src} frames...",
                         )
 
-            while in_flight:
-                enc.write(in_flight.popleft().result())
-                written_count += 1
-                if written_count % 8 == 0 or written_count == n_src:
-                    job.update(
-                        progress=0.52 + 0.43 * (written_count / max(n_src, 1)),
-                        message=f"Đang xử lý & xuất video GPU: {written_count}/{n_src} frames...",
-                    )
+            # Immediately purge heavy intermediate mask/alpha directories once MP4 is finalized
+            shutil.rmtree(work / "matanyone2_alpha", ignore_errors=True)
 
-        # Immediately purge heavy intermediate mask/alpha directories once MP4 is finalized
-        shutil.rmtree(work / "matanyone2_alpha", ignore_errors=True)
-        release_neural_models()
-        clear_vram()
-
-        out_mb = round(out_mp4.stat().st_size / (1024 * 1024), 2)
-        job.update(
-            status="done",
-            progress=1.0,
-            message=f"Hoàn tất {n_src} frames ({out_mb} MB). Phiên vẫn được giữ cho tới khi bấm Xóa phiên.",
-            output_path=str(out_mp4),
-            output_mb=out_mb,
-            disk_mb=_dir_size_mb(work),
-        )
-        STORE.save_meta(sess)
-    except Exception as exc:
-        traceback.print_exc()
-        job.update(status="error", message=f"Lỗi render: {exc}")
-        STORE.save_meta(sess)
-        try:
-            release_neural_models()
-            clear_vram()
-        except Exception:
-            pass
+            out_mb = round(out_mp4.stat().st_size / (1024 * 1024), 2)
+            used_size = job.get("matanyone_size_used", requested_size)
+            size_note = f" MatAnyone 2 dùng {used_size}p." if used_size != requested_size else ""
+            job.update(
+                status="done",
+                progress=1.0,
+                message=f"Hoàn tất {n_src} frames ({out_mb} MB).{size_note} Phiên vẫn được giữ cho tới khi bấm Xóa phiên.",
+                output_path=str(out_mp4),
+                output_mb=out_mb,
+                disk_mb=_dir_size_mb(work),
+            )
+            STORE.save_meta(sess)
+        except Exception as exc:
+            traceback.print_exc()
+            job.update(status="error", message=f"Lỗi render: {exc}")
+            STORE.save_meta(sess)
 
 
 # ---------------------------------------------------------------------------
@@ -2209,61 +2278,62 @@ class TrackReq(BaseModel):
 
 
 def _run_track_job(sess: SessionState, jid: str, req: TrackReq) -> None:
-    job = sess.track_jobs[jid]
-    stage_dir = sess.work_dir / ("track_stage_" + jid)
-    try:
-        with sess.lock:
-            if req.heal_keyframe_gaps:
-                job.update(message="Đang chữa khe nền keyframe...")
-                frames = sorted(k for k, p in sess.confirmed_masks.items() if p.is_file())
-                _heal_confirmed_keyframes(sess, frames)
-            keyframes = {k: load_mask(p) for k, p in sess.confirmed_masks.items() if p.is_file()}
-            existing = {i: p for i, p in enumerate(sess.tracked_masks) if p.is_file()}
-            revision = sess.track_revision
-        result = track_with_keyframes(sess.work_dir / "src_frames", stage_dir, keyframes,
-            start=req.start, end=req.end, existing=existing, auto_detect_new=req.auto_detect_new,
-            sample_step=req.sample_step, progress_cb=lambda progress, message: job.update(progress=progress, message=message),
-            cancel_cb=job["cancel_event"].is_set,
-            frame_cb=lambda idx, path: job.update(last_frame=int(idx), last_path=str(path)))
-        with sess.lock:
-            if job["cancel_event"].is_set():
-                raise TrackingCancelled()
-            if revision != sess.track_revision:
-                raise RuntimeError("Keyframe đã thay đổi trong khi track; hãy chạy lại.")
-            dest_dir = sess.work_dir / "tracked_masks"
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            for idx, path in list(result.mask_paths.items()):
-                if Path(path).parent == stage_dir and Path(path).is_file():
-                    dest = dest_dir / f"{idx:05d}.png"
-                    os.replace(path, dest)
-                    result.mask_paths[idx] = dest
-            for idx, mask in result.auto_keyframes.items():
-                _save_confirmed_mask(sess, idx, mask, push_undo=False, source="auto")
-            n = len(sess.src_frames)
-            sess.tracked_masks = [result.mask_paths.get(i, sess.work_dir / "tracked_masks" / f"{i:05d}.png") for i in range(n)]
-            lo = max(0, req.start if req.start is not None else 0)
-            hi = min(n - 1, req.end if req.end is not None else n - 1)
-            sess.track_stale_frames.difference_update(range(lo, hi + 1))
-            sess.track_flags = {k: v for k, v in sess.track_flags.items() if not lo <= k <= hi}
-            sess.track_flags.update(result.flags)
-            sess.matte_cache.clear()
-            sess.comp_cache.clear()
-            sess.preview_auto_cache.clear()
-            job.update(status="done", progress=1.0, message="Đã hoàn tất theo dõi.",
-                       flags=[{"frame": k, "reason": v} for k, v in sorted(result.flags.items())],
-                       auto_keyframes=sorted(result.auto_keyframes))
-    except TrackingCancelled:
-        with sess.lock:
-            job.update(status="cancelled", message="Đã hủy theo dõi.")
-            sess.track_stale_frames.update(range(max(0, req.start or 0), min(len(sess.src_frames) - 1, req.end if req.end is not None else len(sess.src_frames) - 1) + 1))
-    except Exception as exc:
-        traceback.print_exc()
-        with sess.lock:
-            job.update(status="error", message=f"Lỗi theo dõi: {exc}")
-            sess.track_stale_frames.update(range(max(0, req.start or 0), min(len(sess.src_frames) - 1, req.end if req.end is not None else len(sess.src_frames) - 1) + 1))
-    finally:
-        shutil.rmtree(stage_dir, ignore_errors=True)
-        STORE.save_meta(sess)
+    with _heavy_job():
+        job = sess.track_jobs[jid]
+        stage_dir = sess.work_dir / ("track_stage_" + jid)
+        try:
+            with sess.lock:
+                if req.heal_keyframe_gaps:
+                    job.update(message="Đang chữa khe nền keyframe...")
+                    frames = sorted(k for k, p in sess.confirmed_masks.items() if p.is_file())
+                    _heal_confirmed_keyframes(sess, frames)
+                keyframes = {k: load_mask(p) for k, p in sess.confirmed_masks.items() if p.is_file()}
+                existing = {i: p for i, p in enumerate(sess.tracked_masks) if p.is_file()}
+                revision = sess.track_revision
+            result = track_with_keyframes(sess.work_dir / "src_frames", stage_dir, keyframes,
+                start=req.start, end=req.end, existing=existing, auto_detect_new=req.auto_detect_new,
+                sample_step=req.sample_step, progress_cb=lambda progress, message: job.update(progress=progress, message=message),
+                cancel_cb=job["cancel_event"].is_set,
+                frame_cb=lambda idx, path: job.update(last_frame=int(idx), last_path=str(path)))
+            with sess.lock:
+                if job["cancel_event"].is_set():
+                    raise TrackingCancelled()
+                if revision != sess.track_revision:
+                    raise RuntimeError("Keyframe đã thay đổi trong khi track; hãy chạy lại.")
+                dest_dir = sess.work_dir / "tracked_masks"
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                for idx, path in list(result.mask_paths.items()):
+                    if Path(path).parent == stage_dir and Path(path).is_file():
+                        dest = dest_dir / f"{idx:05d}.png"
+                        os.replace(path, dest)
+                        result.mask_paths[idx] = dest
+                for idx, mask in result.auto_keyframes.items():
+                    _save_confirmed_mask(sess, idx, mask, push_undo=False, source="auto")
+                n = len(sess.src_frames)
+                sess.tracked_masks = [result.mask_paths.get(i, sess.work_dir / "tracked_masks" / f"{i:05d}.png") for i in range(n)]
+                lo = max(0, req.start if req.start is not None else 0)
+                hi = min(n - 1, req.end if req.end is not None else n - 1)
+                sess.track_stale_frames.difference_update(range(lo, hi + 1))
+                sess.track_flags = {k: v for k, v in sess.track_flags.items() if not lo <= k <= hi}
+                sess.track_flags.update(result.flags)
+                sess.matte_cache.clear()
+                sess.comp_cache.clear()
+                sess.preview_auto_cache.clear()
+                job.update(status="done", progress=1.0, message="Đã hoàn tất theo dõi.",
+                           flags=[{"frame": k, "reason": v} for k, v in sorted(result.flags.items())],
+                           auto_keyframes=sorted(result.auto_keyframes))
+        except TrackingCancelled:
+            with sess.lock:
+                job.update(status="cancelled", message="Đã hủy theo dõi.")
+                sess.track_stale_frames.update(range(max(0, req.start or 0), min(len(sess.src_frames) - 1, req.end if req.end is not None else len(sess.src_frames) - 1) + 1))
+        except Exception as exc:
+            traceback.print_exc()
+            with sess.lock:
+                job.update(status="error", message=f"Lỗi theo dõi: {exc}")
+                sess.track_stale_frames.update(range(max(0, req.start or 0), min(len(sess.src_frames) - 1, req.end if req.end is not None else len(sess.src_frames) - 1) + 1))
+        finally:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            STORE.save_meta(sess)
 
 
 @router.post("/api/session/{sid}/track")
@@ -2528,5 +2598,5 @@ if __name__ == "__main__":
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=7883)
     args, _ = parser.parse_known_args()
-    _lower_process_priority()
+    _set_process_priority("below_normal")
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")

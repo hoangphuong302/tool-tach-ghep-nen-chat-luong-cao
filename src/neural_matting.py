@@ -40,6 +40,33 @@ def release_neural_models(keep: Optional[str] = None) -> None:
         torch.cuda.empty_cache()
 
 
+def cap_cuda_memory_to_dedicated(margin_mb: int = 700) -> Optional[int]:
+    """Limit this process's PyTorch CUDA allocator to VRAM that is really free on the card
+    (+ what this process already reserved) minus a safety margin for the desktop, so Windows
+    never spills to shared system RAM. Returns the cap in MB, or None without CUDA."""
+    try:
+        if not torch.cuda.is_available():
+            return None
+        free, total = torch.cuda.mem_get_info()
+        mine = torch.cuda.memory_reserved()
+        cap = mine + free - margin_mb * 2**20
+        frac = min(0.95, max(0.10, cap / total))
+        torch.cuda.set_per_process_memory_fraction(frac)
+        return int(frac * total / 2**20)
+    except Exception:
+        return None
+
+
+def uncap_cuda_memory() -> None:
+    """Remove the cap (fraction 1.0). No-op without CUDA."""
+    try:
+        if not torch.cuda.is_available():
+            return
+        torch.cuda.set_per_process_memory_fraction(1.0)
+    except Exception:
+        return
+
+
 def _release_sam2_if_loaded() -> None:
     try:
         from src.segmentation import release_sam2_cache
