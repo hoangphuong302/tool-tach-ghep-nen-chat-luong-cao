@@ -64,6 +64,7 @@ except ImportError:
 
 from src.relight_harmonizer import (
     RelightConfig,
+    camera_match_params,
     composite_with_relighting,
     detect_emissive_screen_mask,
     estimate_scene_white_linear,
@@ -689,7 +690,7 @@ class PreviewReq(BaseModel):
     light_wrap_strength: float = 0.20
     protect_screen: bool = True
     screen_glare: float = 0.06
-    grain_match: float = 0.35
+    grain_match: float = 1.0
     bg_defocus: float = 0.4
     clean_ai_ghost: bool = False
     linear_compositing: bool = True
@@ -698,7 +699,7 @@ class PreviewReq(BaseModel):
     unified_harmonize: float = 0.65
     contour_relight: float = 0.60
     contour_relight_radius: int = 28
-    sharpness_match: float = 0.55
+    sharpness_match: float = 1.0
     # Background transform, color grading & reverse light/tone matching (BG -> Source)
     bg_scale: float = 1.0
     bg_offset_x: float = 0.0
@@ -927,13 +928,65 @@ def _smoothed_scene_whites(
         if wsum <= 1e-6:
             return None
         out = np.exp(acc / wsum)
-        out = out / float(np.mean(out))
         return tuple(float(x) for x in out)
 
     src_w = _blend("src")
     # Without a new background the backdrop is the blurred source itself: same illuminant.
     bg_w = _blend("bg") if sess.bg_frames else src_w
     return src_w, bg_w
+
+
+def _camera_sample(
+    sess: SessionState, k: int, bg_scale: float, bg_offset_x: float, bg_offset_y: float,
+) -> Optional[Tuple[float, float]]:
+    """(blur sigma, grain std) measured at full resolution on source frame k vs its background."""
+    if not sess.bg_frames:
+        return None
+    key: Tuple[object, ...] = ("cam", str(sess.src_frames[k]), sess.track_revision,
+                               str(sess.bg_frames[_bg_index_for_src_frame(sess, k)]),
+                               round(float(bg_scale), 3), round(float(bg_offset_x), 3), round(float(bg_offset_y), 3))
+    if key in sess.scene_white_cache:
+        return sess.scene_white_cache[key]
+    out: Optional[Tuple[float, float]] = None
+    mask = _load_session_frame_mask(sess, k)
+    src = cv2.imread(str(sess.src_frames[k]))
+    bg_raw = cv2.imread(str(sess.bg_frames[_bg_index_for_src_frame(sess, k)]))
+    if mask is not None and src is not None and bg_raw is not None:
+        h, w = src.shape[:2]
+        bg = transform_background_frame(bg_raw, w, h, scale=bg_scale, offset_x=bg_offset_x, offset_y=bg_offset_y)
+        alpha = cv2.GaussianBlur((mask > 0).astype(np.float32), (0, 0), 1.2)
+        scr = detect_emissive_screen_mask(src, (alpha > 0.15).astype(np.uint8))
+        cam = camera_match_params(src, alpha, bg, scr)
+        if cam is not None:
+            out = (float(cam["sigma"]), float(cam["grain_std"]))
+    sess.scene_white_cache[key] = out
+    return out
+
+
+def _smoothed_camera_match(
+    sess: SessionState, f_idx: int, bg_scale: float = 1.0, bg_offset_x: float = 0.0, bg_offset_y: float = 0.0,
+) -> Optional[Tuple[float, float]]:
+    """Gaussian-blended (sigma, grain) over ~1.5 s so subject softness/grain never flicker."""
+    n = len(sess.src_frames)
+    if n == 0 or not sess.bg_frames:
+        return None
+    lo = max(0, f_idx - _SCENE_WHITE_HALF_WINDOW)
+    hi = min(n - 1, f_idx + _SCENE_WHITE_HALF_WINDOW)
+    ks = [k for k in sorted(set(range((lo // _SCENE_WHITE_STRIDE) * _SCENE_WHITE_STRIDE, hi + 1, _SCENE_WHITE_STRIDE)) | {f_idx}) if lo <= k <= hi]
+    sigma_w = _SCENE_WHITE_HALF_WINDOW / 2.0
+    acc = np.zeros(2, dtype=np.float64)
+    wsum = 0.0
+    for k in ks:
+        v = _camera_sample(sess, k, bg_scale, bg_offset_x, bg_offset_y)
+        if v is None:
+            continue
+        wt = float(np.exp(-0.5 * ((k - f_idx) / sigma_w) ** 2))
+        acc += wt * np.asarray(v, dtype=np.float64)
+        wsum += wt
+    if wsum <= 1e-6:
+        return None
+    out = acc / wsum
+    return (round(float(out[0]), 3), round(float(out[1]), 3))
 
 
 def _ensure_preview_frame_matte(
@@ -1204,12 +1257,17 @@ def _compute_preview_bundle(sess: SessionState, req: PreviewReq) -> Tuple[np.nda
     scene_src_w, scene_bg_w = _smoothed_scene_whites(
         sess, f_idx, float(req.bg_scale), float(req.bg_offset_x), float(req.bg_offset_y)
     )
+    scene_cam = (
+        _smoothed_camera_match(sess, f_idx, float(req.bg_scale), float(req.bg_offset_x), float(req.bg_offset_y))
+        if (float(req.sharpness_match) > 1e-3 or float(req.grain_match) > 1e-4) else None
+    )
 
     comp_key = (
         m_key,
         bg_sig,
         tuple(round(x, 4) for x in scene_src_w) if scene_src_w else None,
         tuple(round(x, 4) for x in scene_bg_w) if scene_bg_w else None,
+        scene_cam,
         round(float(req.ambient_color_strength), 3),
         round(float(req.directional_light_strength), 3),
         round(float(req.black_point_match), 3),
@@ -1268,6 +1326,7 @@ def _compute_preview_bundle(sess: SessionState, req: PreviewReq) -> Tuple[np.nda
         scene_src_white_rgb=scene_src_w,
         scene_bg_white_rgb=scene_bg_w,
         scene_whites_fixed=True,
+        scene_camera_match=scene_cam,
     )
     scr_mask = (
         detect_emissive_screen_mask(fg_clean, (alpha > 0.15).astype(np.uint8))
@@ -1542,6 +1601,11 @@ def _run_render_job(sess: SessionState, job_id: str, req: RenderReq) -> None:
                 _smoothed_scene_whites(sess, t, float(req.bg_scale), float(req.bg_offset_x), float(req.bg_offset_y))
                 for t in range(n_src)
             ]
+            scene_cam_by_frame = (
+                [_smoothed_camera_match(sess, t, float(req.bg_scale), float(req.bg_offset_x), float(req.bg_offset_y))
+                 for t in range(n_src)]
+                if (float(req.sharpness_match) > 1e-3 or float(req.grain_match) > 1e-4) else [None] * n_src
+            )
 
             # Cache static single-image BG once so zero redundant disk reads/warps happen across frames
             static_bg_transformed: Optional[np.ndarray] = None
@@ -1615,6 +1679,7 @@ def _run_render_job(sess: SessionState, job_id: str, req: RenderReq) -> None:
                         scene_src_white_rgb=scene_src_w,
                         scene_bg_white_rgb=scene_bg_w,
                         scene_whites_fixed=True,
+                        scene_camera_match=scene_cam_by_frame[t] if t < len(scene_cam_by_frame) else None,
                     ),
                     frame_idx=t,
                 )

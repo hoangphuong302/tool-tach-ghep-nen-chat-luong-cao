@@ -39,6 +39,9 @@ class RelightConfig:
     scene_src_white_rgb: Optional[Tuple[float, float, float]] = None
     scene_bg_white_rgb: Optional[Tuple[float, float, float]] = None
     scene_whites_fixed: bool = False          # True: use the two values above as given (None = unavailable)
+    # Temporally smoothed camera match (blur sigma px, white grain std 0-255) from the caller; None ->
+    # measured on this frame alone (fine for stills, jittery for video).
+    scene_camera_match: Optional[Tuple[float, float]] = None
 
 
 @dataclass
@@ -400,7 +403,7 @@ def estimate_scene_white_linear(
 ) -> Optional[np.ndarray]:
     """
     Estimate the scene illuminant as the linear-light RGB of its bright near-white surfaces
-    (paper, shirts, walls, desks), normalized to mean 1.0. Returns None when the frame holds
+    (paper, shirts, walls, desks) in absolute linear RGB. Returns None when the frame holds
     too few such references.
 
     Candidates must sit near the Planckian/daylight locus in CIE Lab (|a*| small, b* anywhere
@@ -442,7 +445,9 @@ def estimate_scene_white_linear(
     white = np.median(lin, axis=0).astype(np.float32)
     if float(np.min(white)) <= 1e-4:
         return None
-    return (white / float(np.mean(white))).astype(np.float32)
+    # Absolute linear RGB of the white reference: its colour is the illuminant, its luminance the
+    # exposure the scene's camera gave to a white surface.
+    return white.astype(np.float32)
 
 
 def scene_illuminant_gains_bgr(
@@ -452,16 +457,23 @@ def scene_illuminant_gains_bgr(
 ) -> Optional[np.ndarray]:
     """
     Von Kries chromatic adaptation from the source scene illuminant to the new background
-    illuminant, as linear-light per-channel gains in BGR order. Luminance of white is preserved
-    (exposure is handled by the tone stages). None when either reference is missing.
+    illuminant, plus the exposure ratio of their white references, as linear-light per-channel
+    gains in BGR order. None when either reference is missing.
     """
     s = float(np.clip(strength, 0.0, 1.0))
     if s <= 1e-3 or src_white_rgb is None or bg_white_rgb is None:
         return None
     src_w = np.asarray(src_white_rgb, dtype=np.float32)
     bg_w = np.asarray(bg_white_rgb, dtype=np.float32)
-    g = np.power(np.clip(bg_w / np.maximum(src_w, 1e-4), 0.45, 2.2), s)
-    g = g * (float(src_w @ _Y_WEIGHTS_RGB) / max(float((src_w * g) @ _Y_WEIGHTS_RGB), 1e-6))
+    src_y = max(float(src_w @ _Y_WEIGHTS_RGB), 1e-6)
+    bg_y = max(float(bg_w @ _Y_WEIGHTS_RGB), 1e-6)
+    src_n = src_w / max(float(np.mean(src_w)), 1e-6)
+    bg_n = bg_w / max(float(np.mean(bg_w)), 1e-6)
+    g = np.power(np.clip(bg_n / np.maximum(src_n, 1e-4), 0.45, 2.2), s)
+    g = g * (float(src_n @ _Y_WEIGHTS_RGB) / max(float((src_n * g) @ _Y_WEIGHTS_RGB), 1e-6))
+    # Exposure: a white surface in the new scene is bg_y bright, in the source src_y; the subject
+    # under the new light scales the same way (bounded to +-1 EV).
+    g = g * float(np.clip(bg_y / src_y, 0.5, 2.0)) ** s
     # Safety bound: an implied light change beyond ~2.7x R/B is more likely bright golden or beige
     # albedo posing as white than a real illuminant shift.
     return np.clip(g[::-1], 0.55, 1.7).astype(np.float32)
@@ -485,6 +497,88 @@ def _resolve_scene_whites(
     )
     bg_w = np.asarray(bg_w, dtype=np.float32) if bg_w is not None else estimate_scene_white_linear(bg_bgr)
     return src_w, bg_w
+
+
+_GRAIN_HF_GAIN = 0.82   # HF-band std produced by unit-std white grain (measured on the grain tiles)
+
+
+def _hf_mf_tiles(gray: np.ndarray, t: int = 64):
+    g1 = cv2.GaussianBlur(gray, (0, 0), 1.0)
+    g3 = cv2.GaussianBlur(gray, (0, 0), 3.0)
+    return gray - g1, g1 - g3
+
+
+def _tile_stats(gray: np.ndarray, valid: Optional[np.ndarray], t: int = 64):
+    hf, mf = _hf_mf_tiles(gray, t)
+    h, w = gray.shape
+    rows = []
+    for y in range(0, h - t + 1, t):
+        for x in range(0, w - t + 1, t):
+            if valid is not None and not valid[y:y + t, x:x + t].all():
+                continue
+            m = gray[y:y + t, x:x + t].mean()
+            if m < 25 or m > 235:
+                continue
+            rows.append((float(np.std(mf[y:y + t, x:x + t])), float(np.std(hf[y:y + t, x:x + t]))))
+    return rows
+
+
+def _acutance_and_noise(gray: np.ndarray, valid: Optional[np.ndarray] = None) -> Tuple[Optional[float], Optional[float]]:
+    """Optical acutance (median HF/MF ratio on the most textured tiles) and sensor noise
+    (median HF std on the flattest tiles), both in 0-255 grey units. Texture-robust: noise comes
+    from flat tiles only, sharpness from detail tiles only."""
+    rows = _tile_stats(gray, valid)
+    if len(rows) < 6:
+        return None, None
+    rows.sort()
+    n = max(3, len(rows) // 10)
+    detail = rows[-max(6, min(24, len(rows) // 4)):]
+    acut = float(np.median([hf / max(mf, 1e-3) for mf, hf in detail]))
+    noise = float(np.median([hf for _, hf in rows[:n]]))
+    return acut, noise
+
+
+def camera_match_params(
+    fg_bgr: np.ndarray, alpha: np.ndarray, bg_bgr: np.ndarray, screen_mask: Optional[np.ndarray] = None,
+) -> Optional[Dict[str, float]]:
+    """How to turn the source camera's rendering of the subject into the new background camera's:
+    the Gaussian blur sigma that brings the subject's optical acutance down to the background's,
+    and the white-grain std (0-255) that brings its noise floor up to the background's.
+    Only ever softens / adds grain: a subject cannot be sharper or cleaner than the camera."""
+    core = alpha > 0.97
+    if screen_mask is not None and screen_mask.shape == core.shape:
+        core = core & (screen_mask == 0)
+    if int(np.count_nonzero(core)) < 4096:
+        return None
+    ys, xs = np.where(core)
+    y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+    fg_gray = cv2.cvtColor(fg_bgr[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY).astype(np.float32)
+    valid = core[y0:y1, x0:x1]
+    bg_gray = cv2.cvtColor(bg_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    bg_acut, bg_noise = _acutance_and_noise(bg_gray)
+    fg_acut, fg_noise = _acutance_and_noise(fg_gray, valid)
+    if bg_acut is None or fg_acut is None:
+        return None
+    sigma = 0.0
+    fg_noise_after = fg_noise
+    if fg_acut > bg_acut * 1.04:
+        lo, hi = 0.0, 2.0
+        for _ in range(7):
+            mid = 0.5 * (lo + hi)
+            a_mid, _n = _acutance_and_noise(cv2.GaussianBlur(fg_gray, (0, 0), mid), valid)
+            if a_mid is None:
+                break
+            if a_mid > bg_acut:
+                lo = mid
+            else:
+                hi = mid
+        sigma = round(0.5 * (lo + hi), 2)
+        if sigma > 0.05:
+            _a, fg_noise_after = _acutance_and_noise(cv2.GaussianBlur(fg_gray, (0, 0), sigma), valid)
+    deficit = max(0.0, bg_noise * bg_noise - (fg_noise_after or 0.0) ** 2)
+    grain_std = float(np.sqrt(deficit)) / _GRAIN_HF_GAIN
+    return {"sigma": float(sigma), "grain_std": grain_std, "fg_acut": fg_acut, "bg_acut": bg_acut,
+            "fg_noise": float(fg_noise), "bg_noise": float(bg_noise)}
 
 
 def analyze_pair_optical_signatures(
@@ -1843,7 +1937,6 @@ def _composite_with_relighting_cuda(
                 w_grd = estimate_scene_white_linear(bg_graded_small)
                 if w_raw is not None and w_grd is not None:
                     bg_w_ref = bg_w_ref * (w_grd / np.maximum(w_raw, 1e-4))
-                    bg_w_ref = bg_w_ref / float(np.mean(bg_w_ref))
             illum_g = scene_illuminant_gains_bgr(src_w, bg_w_ref, float(cfg.ambient_color_strength))
 
         # Stage 1: Ambient Color & Exposure Harmonization
@@ -1889,20 +1982,17 @@ def _composite_with_relighting_cuda(
                 tint_t = torch.tensor([b_bias, g_bias, r_bias], device="cuda", dtype=torch.float32).view(1, 3, 1, 1)
                 fg_t = (fg_t + w_shd * tint_t).clamp_(0.0, 1.0)
 
+            # The background's darkest/brightest pixels are surface albedo (black trousers, white
+            # shirts), not a property of the light on the subject: pulling the subject's range toward
+            # them only made hands harsher. A camera difference shows up as a lifted (flared) black
+            # floor or rolled-off highlights, so only ever lift shadows / compress highlights.
             lut_fg = _build_tone_curve_lut(
                 profile.fg_p3, profile.fg_p50, profile.fg_p97,
-                profile.fg_p3 + (profile.bg_p3 - profile.fg_p3) * (0.68 * uni_s),
-                profile.fg_p50 + (profile.bg_p50 - profile.fg_p50) * (0.36 * uni_s),
-                profile.fg_p97 + (profile.bg_p97 - profile.fg_p97) * (0.45 * uni_s),
-            )
-            lut_bg = _build_tone_curve_lut(
-                profile.bg_p3, profile.bg_p50, profile.bg_p97,
-                profile.bg_p3 + (profile.fg_p3 - profile.bg_p3) * (0.32 * uni_s),
-                profile.bg_p50 + (profile.fg_p50 - profile.bg_p50) * (0.28 * uni_s),
-                profile.bg_p97 + (profile.fg_p97 - profile.bg_p97) * (0.25 * uni_s),
+                profile.fg_p3 + max(0.0, profile.bg_p3 - profile.fg_p3) * (0.68 * uni_s),
+                profile.fg_p50,
+                profile.fg_p97 + min(0.0, profile.bg_p97 - profile.fg_p97) * (0.45 * uni_s),
             )
             fg_t = _cuda_apply_tone_lut(fg_t, lut_fg, mask_t=fg_m_t)
-            bg_t = _cuda_apply_tone_lut(bg_t, lut_bg, mask_t=None)
 
         # Stage 1B: Additional Black-Point Fine Tune
         bp_s = float(getattr(cfg, "black_point_match", 0.0)) * (1.0 - 0.55 * uni_s)
@@ -1910,33 +2000,25 @@ def _composite_with_relighting_cuda(
             blend = bp_s * 0.65
             lut_bp = _build_tone_curve_lut(
                 profile.fg_p3, profile.fg_p50, profile.fg_p97,
-                profile.fg_p3 * (1.0 - blend) + np.clip(profile.bg_p3, 0.02, 0.28) * blend,
+                profile.fg_p3 + max(0.0, np.clip(profile.bg_p3, 0.02, 0.28) - profile.fg_p3) * blend,
                 profile.fg_p50,
-                profile.fg_p97 * (1.0 - blend) + np.clip(profile.bg_p97, 0.65, 0.98) * blend,
+                profile.fg_p97 + min(0.0, np.clip(profile.bg_p97, 0.65, 0.98) - profile.fg_p97) * blend,
             )
             fg_t = _cuda_apply_tone_lut(fg_t, lut_bp, mask_t=fg_m_t)
 
-        # Stage 1C: Optical Sharpness / Lens MTF Match on GPU
-        if sharp_s > 1e-3 and profile is not None:
-            fg_ac = max(profile.fg_sharpness, 1e-3)
-            bg_ac = max(profile.bg_sharpness, 1e-3)
-            ratio_ac = bg_ac / fg_ac
-            if ratio_ac > 1.08:
-                sig_s = float(np.clip((ratio_ac - 1.0) * 1.15 * sharp_s, 0.35, 2.4))
-                w_soft = float(np.clip((ratio_ac - 1.05) * 0.95 * sharp_s, 0.15, 0.90))
-                bg_t = (bg_t * (1.0 - w_soft) + _cuda_gaussian_blur(bg_t, sig_s) * w_soft).clamp_(0.0, 1.0)
-            elif ratio_ac < 0.88:
-                inv_r = fg_ac / bg_ac
-                usm_amt = float(np.clip((inv_r - 1.0) * 0.50 * sharp_s, 0.12, 0.72))
-                detail = bg_t - _cuda_gaussian_blur(bg_t, 1.2)
-                mag = detail.abs().max(dim=1, keepdim=True).values
-                gate = ((mag - 0.008) / 0.025).clamp_(0.0, 1.0)
-                bg_t = (bg_t + detail * (usm_amt * gate)).clamp_(0.0, 1.0)
-                if inv_r > 1.25:
-                    fg_sig = float(np.clip((inv_r - 1.20) * 0.30 * sharp_s, 0.25, 0.55))
-                    w_fg = float(np.clip(0.35 * sharp_s, 0.0, 0.40))
-                    fg_soft = _cuda_gaussian_blur(fg_t, fg_sig)
-                    fg_t = torch.where(fg_m_t, (fg_t * (1.0 - w_fg) + fg_soft * w_fg).clamp_(0.0, 1.0), fg_t)
+        # Stage 1C: Camera optics match - soften the subject (colour AND matte edge) to the new
+        # background camera's measured acutance. Never sharpens, never touches the background.
+        cam = None
+        if sharp_s > 1e-3 or grain_s > 1e-4:
+            fixed_cam = getattr(cfg, "scene_camera_match", None)
+            if fixed_cam is not None:
+                cam = {"sigma": float(fixed_cam[0]), "grain_std": float(fixed_cam[1])}
+            else:
+                cam = camera_match_params(fg_clean_bgr, alpha, bg_bgr, screen_mask)
+        if cam is not None and sharp_s > 1e-3 and cam["sigma"] > 0.05:
+            sig_fg = float(cam["sigma"]) * sharp_s
+            fg_t = _cuda_gaussian_blur(fg_t, sig_fg).clamp_(0.0, 1.0)
+            alpha_t = _cuda_gaussian_blur(alpha_t, sig_fg).clamp_(0.0, 1.0)
 
         # Stage 2: 2D Directional Light Field on GPU
         eff_dir = float(np.clip(cfg.directional_light_strength, 0.0, 1.0)) * (1.0 - 0.35 * contour_s)
@@ -2018,8 +2100,12 @@ def _composite_with_relighting_cuda(
             add_fg_c = float(np.sqrt(max(0.0, tgt_c * tgt_c - fg_nc * fg_nc))) * eff_g
             add_bg_l = float(np.sqrt(max(0.0, tgt_l * tgt_l - bg_nl * bg_nl))) * eff_g
             add_bg_c = float(np.sqrt(max(0.0, tgt_c * tgt_c - bg_nc * bg_nc))) * eff_g
-            if grain_s > 1e-4 and add_fg_l < bg_nl * grain_s * 0.5:
-                add_fg_l = bg_nl * grain_s * 0.65
+            if cam is not None:
+                # Measured on flat tiles (texture-robust): add exactly the missing grain, scaled by
+                # the slider, and leave the chosen background as it is.
+                add_fg_l = float(cam["grain_std"]) / 255.0 * grain_s
+                add_fg_c = 0.35 * add_fg_l
+                add_bg_l = add_bg_c = 0.0
 
             if add_fg_l > 5e-4 or add_fg_c > 5e-4:
                 ln_t = _GRAIN_TILE_CUDA[sy : sy + h, sx : sx + w].unsqueeze(0).unsqueeze(0)
@@ -2050,28 +2136,22 @@ def _composite_with_relighting_cuda(
         lw_str = float(np.clip(cfg.light_wrap_strength, 0.0, 1.0))
 
         def _gpu_light_wrap(f_in, b_in):
+            # Light wrap: background light spilling over the subject's silhouette. A blurred copy of
+            # the background is mixed into a thin band just inside the matte edge, weighted by how
+            # much open background surrounds each edge pixel. (The previous version multiplied the
+            # FG by a near-zero gain and had no measurable effect.)
             if lw_rad <= 0 or lw_str <= 1e-3:
                 return f_in
-            w_div = 4 if min(h, w) >= 720 else 2
-            sh_w, sw_w = max(64, h // w_div), max(64, w // w_div)
-            m_s = cv2.resize((alpha > 0.45).astype(np.uint8), (sw_w, sh_w), interpolation=cv2.INTER_NEAREST)
-            if not np.any(m_s > 0) or np.all(m_s > 0):
-                return f_in
-            d_in = cv2.distanceTransform(m_s, cv2.DIST_L2, 5)
-            d_out = cv2.distanceTransform(1 - m_s, cv2.DIST_L2, 5)
-            sdf = (d_in - d_out) * float(w_div)
-            falloff_s = np.clip(1.0 - (np.abs(sdf) - 0.5) / float(lw_rad), 0.0, 1.0).astype(np.float32)
-            b_env_s = _cuda_gaussian_blur(F.interpolate(b_in, size=(sh_w, sw_w), mode="area"), 12.0 / float(w_div))
-            falloff_t = F.interpolate(
-                torch.from_numpy(falloff_s).to("cuda", non_blocking=True).unsqueeze(0).unsqueeze(0),
-                size=(h, w),
-                mode="bilinear",
-                align_corners=False,
-            )
-            env_t = F.interpolate(b_env_s, size=(h, w), mode="bilinear", align_corners=False)
-            headroom = 1.0 - f_in.max(dim=1, keepdim=True).values
-            gain = falloff_t * falloff_t * headroom * (0.18 * lw_str)
-            return (f_in * (1.0 + env_t * gain)).clamp_(0.0, 1.0)
+            rad = float(lw_rad) * max(1.0, min(h, w) / 1080.0)
+            outside = (1.0 - alpha_t).clamp_(0.0, 1.0)
+            spill = _cuda_gaussian_blur(outside, max(0.8, rad))
+            band = (spill * alpha_t).clamp_(0.0, 1.0)
+            env = _cuda_gaussian_blur(F.interpolate(b_in, scale_factor=0.5, mode="area"), max(1.0, rad))
+            env = F.interpolate(env, size=(h, w), mode="bilinear", align_corners=False)
+            wgt = (band * (1.6 * lw_str)).clamp_(0.0, 0.85)
+            if scr_t_mask is not None:
+                wgt = torch.where(scr_t_mask, wgt * 0.0, wgt)
+            return (f_in * (1.0 - wgt) + env * wgt).clamp_(0.0, 1.0)
 
         if cfg.linear_compositing:
             fg_lin = fg_t.clamp_(0.0, 1.0).pow_(2.2)
@@ -2192,7 +2272,6 @@ def composite_with_relighting(
             w_grd = estimate_scene_white_linear(bg_bgr)
             if w_raw is not None and w_grd is not None:
                 bg_w_ref = bg_w_ref * (w_grd / np.maximum(w_raw, 1e-4))
-                bg_w_ref = bg_w_ref / float(np.mean(bg_w_ref))
         illum_g = scene_illuminant_gains_bgr(src_w, bg_w_ref, float(cfg.ambient_color_strength))
     fg_harmonized_bgr = _transfer_ambient_lab(
         fg_clean_bgr,
