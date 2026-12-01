@@ -21,6 +21,71 @@ def _distance(region: np.ndarray) -> np.ndarray:
     return cv2.distanceTransform(region, cv2.DIST_L2, cv2.DIST_MASK_5)
 
 
+def _minimum_caliper_width(component: np.ndarray) -> float:
+    """Return the minimum span of the component across any direction."""
+    hull = cv2.convexHull(cv2.findNonZero(component)).reshape(-1, 2).astype(np.float64)
+    if len(hull) < 3:
+        return 0.0
+    edges = np.roll(hull, -1, axis=0) - hull
+    # The narrowest pair of parallel supporting lines includes a hull edge.
+    return min(np.ptp(hull[:, 0] * dy - hull[:, 1] * dx) / np.hypot(dx, dy)
+               for dx, dy in edges)
+
+
+def apply_tracked_foreground_floor(
+    alpha: np.ndarray,
+    tracked_mask: np.ndarray,
+    hole_radius: int = 7,
+) -> np.ndarray:
+    """Restore thin alpha holes that lie entirely near the tracked mask boundary."""
+    mask = (tracked_mask > 127).astype(np.uint8)
+    if mask.shape != alpha.shape:
+        mask = cv2.resize(mask, alpha.shape[::-1], interpolation=cv2.INTER_NEAREST)
+
+    hole = (mask & (alpha < 0.5)).astype(np.uint8)
+    scale = min(alpha.shape) / 1080
+    radius = max(1, round(hole_radius * scale))
+    max_depth = 24 * scale
+    max_width = 15 * scale
+    offsets = np.arange(-radius, radius + 1)
+    disc = (offsets[:, None] ** 2 + offsets ** 2 <= radius ** 2).astype(np.uint8)
+    seeds = cv2.erode(hole, disc, borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(hole, connectivity=8)
+    # Measure to background in the tracked mask, ignoring the image border.
+    depth = cv2.distanceTransform(mask, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    protected = np.zeros(count, dtype=bool)
+    protected[0] = True  # Everything outside an alpha hole.
+    # One thick or deep pixel protects its entire connected hole, including narrow tails.
+    protected[labels[(seeds > 0) | ((hole > 0) & (depth > max_depth))]] = True
+    for label in np.flatnonzero(~protected):
+        x, y, width, height = stats[label, :4]
+        if min(width, height) - 1 < max_width:
+            continue
+        component = (labels[y:y + height, x:x + width] == label).astype(np.uint8)
+        protected[label] = _minimum_caliper_width(component) >= max_width
+    restore = ~protected[labels]
+    corrected = alpha.copy()
+    corrected[restore] = np.maximum(alpha[restore], np.minimum(depth[restore] / 1.35, 1.0))
+    return corrected
+
+
+
+def cap_alpha_to_tracked_mask(alpha: np.ndarray, tracked_mask: np.ndarray, radius: float = 3.0, falloff: float = 4.0) -> np.ndarray:
+    """Cap alpha outside the tracked mask: full inside dilate(mask, radius), smooth fall to 0 over `falloff` px."""
+    mask = (tracked_mask > 127).astype(np.uint8)
+    if mask.shape != alpha.shape:
+        mask = cv2.resize(mask, alpha.shape[::-1], interpolation=cv2.INTER_NEAREST)
+    if not mask.any():
+        return alpha
+    scale = min(alpha.shape) / 1080
+    r = radius * scale
+    fall = max(1.0, falloff * scale)
+    dist = cv2.distanceTransform(1 - mask, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    gain = np.clip(1.0 - (dist - r) / fall, 0.0, 1.0)
+    gain = gain * gain * (3.0 - 2.0 * gain)
+    return (alpha * gain).astype(alpha.dtype)
+
+
 def _fits_disc(distance: np.ndarray, radius: int) -> np.ndarray:
     # Open with a disc by expanding the set of valid disc centers.
     centers = (distance > radius).astype(np.uint8)

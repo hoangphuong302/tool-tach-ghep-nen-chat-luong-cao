@@ -386,6 +386,7 @@ def audit_and_heal_video_mattes(
     heal_repropagate_cb: Optional[Callable[[Dict[int, np.ndarray]], None]] = None,
     progress_cb: Optional[Callable[[float, str], None]] = None,
     confirmed_frame_indices: Optional[set[int]] = None,
+    tracked_mask_paths: Optional[List[Path]] = None,
 ) -> Dict[str, Any]:
     """
     Stratified 10% Multi-Model QA Audit & Closed-Loop Auto-Healing:
@@ -487,6 +488,7 @@ def audit_and_heal_video_mattes(
     healed_keyframes: Dict[int, np.ndarray] = {}
     samples_report: List[Dict[str, Any]] = []
     healed_frame_ids: List[int] = []
+    rejected_notes: List[Dict[str, Any]] = []
 
     try:
         for i_step, t in enumerate(audit_indices):
@@ -551,7 +553,23 @@ def audit_and_heal_video_mattes(
                     for cid in range(1, ne):
                         area_e = int(se[cid, cv2.CC_STAT_AREA])
                         if min_exc_area <= area_e <= max_exc_area:
+                            ex0, ey0 = int(se[cid, cv2.CC_STAT_LEFT]), int(se[cid, cv2.CC_STAT_TOP])
+                            ew0, eh0 = int(se[cid, cv2.CC_STAT_WIDTH]), int(se[cid, cv2.CC_STAT_HEIGHT])
+                            if ex0 <= 2 or ey0 <= 2 or ex0 + ew0 >= w - 2 or ey0 + eh0 >= h - 2:
+                                # A blob touching the frame edge is a hand/object entering the frame, never a leak.
+                                rejected_notes.append({"frame_idx": int(t), "reason": "excess_touches_frame_edge", "px": area_e})
+                                continue
                             excess_mask[le == cid] = 1
+                    # Never erase more than ~5% of the existing tracked foreground (BiRefNet may simply miss a part).
+                    if tracked_mask_paths is not None and t < len(tracked_mask_paths) and np.any(excess_mask > 0):
+                        trk = cv2.imread(str(tracked_mask_paths[t]), cv2.IMREAD_GRAYSCALE)
+                        if trk is not None and trk.shape[:2] == (h, w):
+                            trk_fg = trk >= 128
+                            trk_area = max(1, int(np.sum(trk_fg)))
+                            lost_px = int(np.sum(trk_fg & (excess_mask > 0)))
+                            if lost_px > 0.05 * trk_area:
+                                rejected_notes.append({"frame_idx": int(t), "reason": "excess_removes_>5pct_of_tracked_fg", "px": lost_px})
+                                excess_mask[:] = 0
 
             repaired_total = ((bezel_mask > 0) | (missing_mask > 0)).astype(np.uint8)
             miss_px = int(np.sum(repaired_total > 0))
@@ -620,6 +638,7 @@ def audit_and_heal_video_mattes(
         progress_cb(1.0, summary)
 
     return {
+        "rejected_heals": rejected_notes,
         "audited_count": len(audit_indices),
         "total_frames": n_frames,
         "sample_pct": round((len(audit_indices) / max(1, n_frames)) * 100.0, 1),

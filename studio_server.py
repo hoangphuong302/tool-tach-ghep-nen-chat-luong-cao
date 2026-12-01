@@ -37,7 +37,7 @@ from src.flow_prompt_engine import (
     analyze_video_optical_profile,
     generate_matched_background_prompts,
 )
-from src.matte_engine import guided_video_matte, matte_single_frame
+from src.matte_engine import apply_tracked_foreground_floor, cap_alpha_to_tracked_mask, guided_video_matte, matte_single_frame
 
 # Matte Engine v2 removes background gaps but still flickers more than legacy MatAnyone2
 # on the reference clip; keep it opt-in until the bench shows no metric regressed.
@@ -1084,19 +1084,35 @@ def _run_render_job(sess: SessionState, job_id: str, req: RenderReq) -> None:
                 STORE.save_meta(sess)
                 tracked_paths = list(sess.tracked_masks)
 
+        def _render_video_alpha(keyframes: Dict[int, np.ndarray], progress_cb=None) -> List[Path]:
+            output_dir = work / "matanyone2_alpha"
+            if USE_MATTE_ENGINE_V2:
+                alpha_paths = guided_video_matte(
+                    src_frames, tracked_paths, keyframes, output_dir,
+                    max_internal_size=int(req.matanyone_max_size), progress_cb=progress_cb)
+            else:
+                alpha_paths = [Path(p) for p in run_matanyone2_video(
+                    src_frames, keyframes, output_dir,
+                    max_internal_size=int(req.matanyone_max_size), progress_cb=progress_cb)]
+
+            for alpha_path, mask_path in zip(alpha_paths, tracked_paths, strict=True):
+                alpha = load_alpha(alpha_path)
+                mask = cv2.imread(str(mask_path), cv2.IMREAD_GRAYSCALE)
+                if mask is None:
+                    raise FileNotFoundError(f"Mask not found: {mask_path}")
+                corrected = cap_alpha_to_tracked_mask(apply_tracked_foreground_floor(alpha, mask), mask)
+                if not np.array_equal(corrected, alpha):
+                    encoded = np.rint(corrected * 255).astype(np.uint8)
+                    if not cv2.imwrite(str(alpha_path), encoded, [cv2.IMWRITE_PNG_COMPRESSION, 1]):
+                        raise OSError(f"Cannot write alpha: {alpha_path}")
+            return alpha_paths
+
         if n_src > 1 and req.matting_engine == "matanyone2":
             job.update(progress=0.28, message="Đang chạy MatAnyone 2 GPU Video Matting...")
             _ma_progress = lambda done, tot: job.update(
                 progress=0.28 + 0.17 * (done / max(tot, 1)),
                 message=f"MatAnyone 2 GPU: {done}/{tot} frames...")
-            if USE_MATTE_ENGINE_V2:
-                alpha_or_mask_paths = guided_video_matte(
-                    src_frames, tracked_paths, confirmed, work / "matanyone2_alpha",
-                    max_internal_size=int(req.matanyone_max_size), progress_cb=_ma_progress)
-            else:
-                alpha_or_mask_paths = [Path(p) for p in run_matanyone2_video(
-                    src_frames, confirmed, work / "matanyone2_alpha",
-                    max_internal_size=int(req.matanyone_max_size), progress_cb=_ma_progress)]
+            alpha_or_mask_paths = _render_video_alpha(confirmed, progress_cb=_ma_progress)
             is_alpha_stream = True
         elif n_src == 1:
             alpha_or_mask_paths = [sess.confirmed_masks[next(iter(sess.confirmed_masks))]]
@@ -1116,15 +1132,8 @@ def _run_render_job(sess: SessionState, job_id: str, req: RenderReq) -> None:
                 result = track_with_keyframes(work / "src_frames", work / "tracked_masks", merged_kfs,
                     existing={i: p for i, p in enumerate(tracked_paths)}, auto_detect_new=False)
                 tracked_paths = [result.mask_paths[i] for i in range(n_src)]
-                if is_alpha_stream and not USE_MATTE_ENGINE_V2:
-                    alpha_or_mask_paths[:] = [Path(p) for p in run_matanyone2_video(
-                        src_frames, merged_kfs, work / "matanyone2_alpha",
-                        max_internal_size=int(req.matanyone_max_size))]
-                elif is_alpha_stream:
-                    alpha_or_mask_paths[:] = guided_video_matte(
-                        src_frames, tracked_paths, merged_kfs, work / "matanyone2_alpha",
-                        max_internal_size=int(req.matanyone_max_size),
-                    )
+                if is_alpha_stream:
+                    alpha_or_mask_paths[:] = _render_video_alpha(merged_kfs)
                 else:
                     alpha_or_mask_paths[:] = tracked_paths
                 with sess.lock:
@@ -1150,6 +1159,7 @@ def _run_render_job(sess: SessionState, job_id: str, req: RenderReq) -> None:
                     message=msg,
                 ),
                 confirmed_frame_indices=set(confirmed.keys()),
+                tracked_mask_paths=list(tracked_paths),
             )
             job["qa_report"] = qa_report
 

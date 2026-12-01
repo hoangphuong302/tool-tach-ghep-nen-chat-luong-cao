@@ -19,6 +19,116 @@ def _video(tmp_path, masks, brightness=None):
     return frames, semantic
 
 
+def test_tracked_foreground_floor_feathers_thin_details_and_preserves_gaps():
+    mask = np.zeros((640, 360), dtype=np.uint8)
+    mask[100:500, 80:280] = 255
+    mask[105:120, 281:284] = 255
+    alpha = (mask > 127).astype(np.float32)
+    alpha[100:500, 80:82] = 0.0
+    alpha[105:120, 281:284] = 0.0
+    alpha[180, 80] = 0.95
+
+    result = matte_engine.apply_tracked_foreground_floor(alpha, mask)
+
+    assert 0.5 < result[200, 80] < result[200, 81] == 1.0
+    assert result[200, 180] == 1.0
+    assert result[180, 80] == alpha[180, 80]
+    assert result[112, 282] == 1.0
+    np.testing.assert_array_equal(result[mask == 0], alpha[mask == 0])
+    assert np.all(result >= alpha)
+
+
+def test_tracked_foreground_floor_preserves_whole_thick_hole_with_thin_tail():
+    mask = np.zeros((300, 400), dtype=np.uint8)
+    mask[20:280, 20:25] = 255
+    alpha = (mask > 127).astype(np.float32)
+    alpha[180:240, 20:25] = 0.2
+    alpha[130:180, 22:23] = 0.3
+    alpha[50:80, 22:23] = 0.1
+
+    result = matte_engine.apply_tracked_foreground_floor(alpha, mask)
+
+    np.testing.assert_array_equal(result[130:240], alpha[130:240])
+    assert np.all(result[50:80, 22:23] == 1.0)
+    assert np.all(result >= alpha)
+
+
+def test_tracked_foreground_floor_fills_both_strip_orientations_and_preserves_deep_holes():
+    mask = np.zeros((320, 320), dtype=np.uint8)
+    mask[40:280, 40:280] = 255
+    alpha = (mask > 127).astype(np.float32)
+    alpha[60:180, 40:43] = 0.2
+    alpha[40:43, 60:180] = 0.2
+    alpha[60:180, 100:101] = 0.1
+
+    result = matte_engine.apply_tracked_foreground_floor(alpha, mask)
+
+    np.testing.assert_array_equal(result[60:180, 40:43], result[40:43, 60:180].T)
+    assert np.all(result[60:180, 40:43] > 0.5)
+    np.testing.assert_array_equal(result[60:180, 100:101], alpha[60:180, 100:101])
+
+
+def test_tracked_foreground_floor_does_not_count_image_edge_as_mask_boundary():
+    mask = np.zeros((300, 400), dtype=np.uint8)
+    mask[:, :300] = 255
+    alpha = (mask > 127).astype(np.float32)
+    alpha[60:180, :2] = 0.2
+    alpha[60:180, 298:300] = 0.2
+
+    result = matte_engine.apply_tracked_foreground_floor(alpha, mask)
+
+    np.testing.assert_array_equal(result[60:180, :2], alpha[60:180, :2])
+    assert np.all(result[60:180, 298:300] > 0.5)
+
+
+def test_tracked_foreground_floor_preserves_shallow_hole_with_wide_span():
+    mask = np.zeros((320, 320), dtype=np.uint8)
+    mask[40:280, 40:47] = 255
+    alpha = (mask > 127).astype(np.float32)
+    # A thin L fits no disc, but its span is wide and lies near the mask boundary.
+    alpha[100:140, 40] = 0.2
+    alpha[139, 40:47] = 0.2
+
+    result = matte_engine.apply_tracked_foreground_floor(alpha, mask)
+    rotated = matte_engine.apply_tracked_foreground_floor(
+        cv2.rotate(alpha, cv2.ROTATE_90_CLOCKWISE), cv2.rotate(mask, cv2.ROTATE_90_CLOCKWISE))
+
+    np.testing.assert_array_equal(result, alpha)
+    np.testing.assert_array_equal(cv2.rotate(rotated, cv2.ROTATE_90_COUNTERCLOCKWISE), result)
+
+
+@pytest.mark.parametrize("short_side, radius", [(540, 4), (1080, 7)])
+def test_tracked_foreground_floor_scales_hole_radius_to_alpha_resolution(short_side, radius):
+    mask = np.zeros((short_side, short_side + 100), dtype=np.uint8)
+    mask[20:-20, 100:100 + 2 * radius + 1] = 255
+    alpha = (mask > 127).astype(np.float32)
+    alpha[100:180, 100:100 + 2 * radius - 1] = 0.1
+    alpha[250:330, 100:100 + 2 * radius + 1] = 0.2
+
+    result = matte_engine.apply_tracked_foreground_floor(alpha, mask)
+
+    assert np.all(result[100:180, 100:100 + 2 * radius - 1] > 0.5)
+    np.testing.assert_array_equal(result[250:330, 100:100 + 2 * radius + 1],
+                                  alpha[250:330, 100:100 + 2 * radius + 1])
+
+
+def test_tracked_foreground_floor_resizes_grayscale_track_without_lowering_alpha():
+    mask = np.full((150, 200), 127, dtype=np.uint8)
+    mask[10:140, 10:190] = 128
+    alpha = np.full((300, 400), 0.13, dtype=np.float32)
+    alpha[20:280, 20:380] = 0.75
+    alpha[60:180, 20:21] = 0.2
+    before = alpha.copy()
+
+    result = matte_engine.apply_tracked_foreground_floor(alpha, mask)
+
+    assert result[100, 20] > 0.5
+    assert result[100, 100] == alpha[100, 100]
+    assert np.all(result >= alpha)
+    np.testing.assert_array_equal(result[:20], alpha[:20])
+    np.testing.assert_array_equal(alpha, before)
+
+
 def test_trimap_default_and_explicit_band():
     mask = np.zeros((80, 120), dtype=np.uint8)
     mask[20:60, 30:90] = 255
@@ -150,3 +260,16 @@ def test_single_frame_preserves_semantic_core_and_exterior(monkeypatch):
     assert alpha[30, 30] == 1
     assert alpha[30, 9] == 0
     assert alpha[30, 17] == 0.75
+
+
+def test_cap_alpha_to_tracked_mask_keeps_near_edge_and_trims_far_leak():
+    from src.matte_engine import cap_alpha_to_tracked_mask
+
+    mask = np.zeros((100, 100), np.uint8)
+    mask[:, :50] = 255
+    alpha = np.ones((100, 100), np.float32)
+    capped = cap_alpha_to_tracked_mask(alpha, mask, radius=3.0 * 1080 / 100)
+    assert capped[:, :50].min() == 1.0
+    assert capped[50, 52] == 1.0  # inside the dilation radius
+    assert capped[50, 99] == 0.0  # far outside
+    assert np.all(np.diff(capped[50, 50:]) <= 1e-6)  # smooth, monotonic fall
