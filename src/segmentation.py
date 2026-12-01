@@ -987,8 +987,15 @@ def auto_cut_universal_hybrid(
     if fg_frac < 0.008 or fg_frac > 0.94:
         return mask_bi, alpha_bi
 
-    # Universal BiRefNet + SAM 2.1 completeness fusion (box + core/near-ring background anchors)
-    ys, xs = np.where(mask_bi > 0)
+    # Universal BiRefNet + SAM 2.1 completeness fusion (box + core/near-ring background anchors).
+    # The box spans everything BiRefNet leans foreground on (alpha >= 0.15) that is connected to its
+    # confident mask: BiRefNet fades out on limbs leaving the frame (a forearm reaching the frame
+    # edge), and a box drawn from the confident part alone forbids SAM from recovering them.
+    lean = (alpha_bi >= 0.15).astype(np.uint8)
+    n_ln, l_ln, _, _ = cv2.connectedComponentsWithStats(lean, connectivity=8)
+    lean_ids = np.unique(l_ln[(mask_bi > 0) & (lean > 0)])
+    support = np.isin(l_ln, lean_ids[lean_ids > 0]) | (mask_bi > 0)
+    ys, xs = np.where(support)
     bx0, by0 = max(0, int(xs.min()) - 8), max(0, int(ys.min()) - 8)
     bx1, by1 = min(w, int(xs.max()) + 9), min(h, int(ys.max()) + 9)
     rgb = cv2.cvtColor(src_bgr, cv2.COLOR_BGR2RGB)
@@ -1010,6 +1017,19 @@ def auto_cut_universal_hybrid(
         & (alpha_bi <= 0.08)
     )
     bg_anchor_zone = near_bg_ring if int(np.sum(near_bg_ring)) >= 40 else ext_zone
+    # Never mark as background a pixel that continues the adjacent foreground's colour (skin of a
+    # wrist/forearm BiRefNet faded out on): such a negative prompt tells SAM to cut the limb off.
+    fg_core = (alpha_bi >= 0.80).astype(np.uint8)
+    if np.any(fg_core):
+        lab_n = cv2.cvtColor(src_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+        win = max(15, int(round(0.04 * max(h, w))) | 1)
+        cnt = cv2.blur(fg_core.astype(np.float32), (win, win))
+        fg_mean = cv2.blur(lab_n * fg_core[..., None], (win, win)) / np.maximum(cnt[..., None], 1e-6)
+        d_fg_local = np.linalg.norm((lab_n - fg_mean) * np.array([0.45, 1.25, 1.25], np.float32), axis=2)
+        continues_fg = (cnt > 0.02) & (d_fg_local < 14.0)
+        filtered = bg_anchor_zone & ~continues_fg
+        if int(np.sum(filtered)) >= 40:
+            bg_anchor_zone = filtered
     ny, nx = np.where(bg_anchor_zone)
     if len(nx) == 0:
         ny, nx = np.where(ext_zone)
@@ -1021,9 +1041,9 @@ def auto_cut_universal_hybrid(
             if len(neg_pts) >= 6:
                 break
 
-    mask_out = mask_bi
-    alpha_out = alpha_bi
-    try:
+    def _sam_pass(bx0: int, by0: int, bx1: int, by1: int, pos_pts, neg_pts):
+        mask_out = mask_bi
+        alpha_out = alpha_bi
         _, predictor, device, same_frame, frame_sig = _get_cached_sam2_predictor(
             rgb,
             checkpoints_dir,
@@ -1046,7 +1066,7 @@ def auto_cut_universal_hybrid(
                 )
         best_i = 0
         best_iou = -1.0
-        bi_b = mask_bi > 0
+        bi_b = support
         for s_idx in range(len(sam_m)):
             mc = sam_m[s_idx] > 0.0
             iou = float(np.sum(mc & bi_b)) / max(1.0, float(np.sum(mc | bi_b)))
@@ -1102,7 +1122,12 @@ def auto_cut_universal_hybrid(
 
             # Universal local background vs foreground Lab check (exclude candidate parts from bg sample)
             comp_u8 = comp.astype(np.uint8)
-            local_bg = (cv2.dilate(comp_u8, k55) > 0) & (cand_rec == 0) & (alpha_bi <= 0.08)
+            # Sample "background" only where SAM was asked (inside the box) and also says background;
+            # outside the box SAM never judged, so a limb continuing out of it is not background.
+            local_bg = (
+                (cv2.dilate(comp_u8, k55) > 0) & (cand_rec == 0) & (alpha_bi <= 0.08)
+                & (box_mask > 0) & (sam_best == 0)
+            )
             if int(np.sum(local_bg)) < 20:
                 local_bg = ext_zone
             if np.any(local_bg):
@@ -1110,7 +1135,7 @@ def auto_cut_universal_hybrid(
                 bg_q = np.percentile(bg_vals, [20, 50, 80], axis=0) if len(bg_vals) >= 6 else np.median(bg_vals, axis=0)[None, :]
                 comp_med = np.median(lab[comp], axis=0)
                 d_bg = float(np.min(np.linalg.norm((bg_q - comp_med[None, :]) * w_lab_c[None, :], axis=1)))
-                local_fg = (cv2.dilate(comp_u8, k13) > 0) & (alpha_bi >= 0.75)
+                local_fg = (cv2.dilate(comp_u8, k55) > 0) & (alpha_bi >= 0.75)
                 d_fg = float(np.linalg.norm((np.median(lab[local_fg], axis=0) - comp_med) * w_lab_c)) if np.any(local_fg) else 1e9
                 if d_bg < 22.0 or (d_bg < 38.0 and d_bg < d_fg * 1.05):
                     continue
@@ -1141,6 +1166,45 @@ def auto_cut_universal_hybrid(
                 0,
             )
             alpha_out = np.clip(alpha_bi * (1.0 - splice_w) + local_a * splice_w, 0.0, 1.0).astype(np.float32)
+        return mask_out, alpha_out
+
+    mask_out = mask_bi
+    alpha_out = alpha_bi
+    try:
+        mask_out, alpha_out = _sam_pass(bx0, by0, bx1, by1, pos_pts, neg_pts)
+        # The subject may continue past the box (a forearm leaving the frame): SAM never judged
+        # pixels outside it, so the result is cut straight along the box side. Widen every side
+        # the result touches (that is not already the frame edge) and ask SAM once more.
+        side = max(4, int(round(0.01 * max(h, w))))
+        mo = mask_out > 0
+        # Only parts SAM added beyond BiRefNet's own support can be cut by the box (the box was
+        # drawn around the support, so the support always touches it).
+        added = mo & ~support
+        nb = [bx0, by0, bx1, by1]
+        bw0, bh0 = bx1 - bx0, by1 - by0
+        if bx0 > 0 and np.any(added[by0:by1, bx0:bx0 + side]):
+            nb[0] = max(0, bx0 - bw0 // 2)
+        if bx1 < w and np.any(added[by0:by1, bx1 - side:bx1]):
+            nb[2] = min(w, bx1 + bw0 // 2)
+        if by0 > 0 and np.any(added[by0:by0 + side, bx0:bx1]):
+            nb[1] = max(0, by0 - bh0 // 2)
+        if by1 < h and np.any(added[by1 - side:by1, bx0:bx1]):
+            nb[3] = min(h, by1 + bh0 // 2)
+        if nb != [bx0, by0, bx1, by1]:
+            grown = (mo & (mask_bi == 0))
+            gy, gx = np.where(grown)
+            pos2 = list(pos_pts)
+            if len(gx) > 0:
+                for i in range(0, len(gx), max(1, len(gx) // 2))[:2]:
+                    pos2.append([float(gx[i]), float(gy[i])])
+            neg2 = [p for p in neg_pts if not mo[int(p[1]), int(p[0])]]
+            m2, a2 = _sam_pass(nb[0], nb[1], nb[2], nb[3], pos2, neg2)
+            # Accept a pass that keeps (almost) everything already accepted and adds to it.
+            m2b = m2 > 0
+            kept = float(np.sum(m2b & mo)) / max(1.0, float(np.sum(mo)))
+            if kept >= 0.98 and int(np.sum(m2b & ~mo)) > 0:
+                alpha_out = np.where(m2b & ~mo, a2, alpha_out).astype(np.float32)
+                mask_out = (mo | m2b).astype(np.uint8)
     except Exception:
         pass
     finally:
