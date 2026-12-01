@@ -381,6 +381,11 @@ class SessionStore:
         freed_mb = 0.0
         target_dir = sess.work_dir if sess is not None else (self.base_dir / sid)
         if sess is not None:
+            # Stop this session's tracking so no worker keeps the GPU busy on deleted files.
+            for job in list(sess.track_jobs.values()):
+                ev = job.get("cancel_event")
+                if ev is not None and job.get("status") == "running":
+                    ev.set()
             with sess.lock:
                 sess.matte_cache.clear()
                 sess.bg_cache.clear()
@@ -388,13 +393,17 @@ class SessionStore:
                 sess.preview_auto_cache.clear()
                 sess.birefnet_alpha_by_frame.clear()
                 sess.undo_stacks.clear()
+                sess.scene_white_cache.clear()
+            sess = None
         if target_dir.exists():
             freed_mb = _dir_size_mb(target_dir)
             shutil.rmtree(target_dir, ignore_errors=True)
         if release_gpu:
+            # Hand everything back to the PC: all AI models (BiRefNet/ViTMatte/MatAnyone/SAM 2),
+            # VRAM, frame caches of idle sessions and freed heap pages. Skipped only while another
+            # render/track is still running; the idle watcher finishes the job afterwards.
             try:
-                release_neural_models()
-                clear_vram()
+                release_idle_memory()
             except Exception:
                 pass
         return freed_mb

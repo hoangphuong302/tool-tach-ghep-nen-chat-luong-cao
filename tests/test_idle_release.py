@@ -40,3 +40,27 @@ def test_tab_close_beacon_schedules_release_and_new_requests_cancel_it(tmp_path,
     assert studio_server._ACTIVITY["tab_closed_at"] > 0
     client.get("/matting/api/health")
     assert studio_server._ACTIVITY["tab_closed_at"] == 0.0
+
+
+def test_delete_session_releases_everything_and_stops_its_tracking(tmp_path, monkeypatch) -> None:
+    import threading
+
+    store = studio_server.SessionStore(base_dir=tmp_path / "sessions", ttl_seconds=600)
+    monkeypatch.setattr(studio_server, "STORE", store)
+    calls = []
+    monkeypatch.setattr(studio_server, "release_idle_memory", lambda: calls.append("release") or True)
+    client = TestClient(studio_server.app)
+
+    sid = client.post("/matting/api/session").json()["session_id"]
+    keep = client.post("/matting/api/session").json()["session_id"]
+    sess = store.get(sid)
+    ev = threading.Event()
+    sess.track_jobs["t"] = {"status": "running", "cancel_event": ev}
+    work = sess.work_dir
+
+    r = client.post(f"/matting/api/session/{sid}/cleanup")
+    assert r.status_code == 200 and r.json()["cleaned"] is True
+    assert ev.is_set(), "running tracking of the deleted session must be cancelled"
+    assert calls == ["release"], "deleting a session must hand all models/VRAM/RAM back"
+    assert not work.exists()
+    assert store.get(keep).work_dir.exists(), "other sessions stay untouched"
