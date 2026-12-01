@@ -1428,9 +1428,10 @@ def _run_render_job(sess: SessionState, job_id: str, req: RenderReq) -> None:
                         return
                     merged_kfs = {**healed_kfs, **confirmed}
                     result = track_with_keyframes(work / "src_frames", work / "tracked_masks", merged_kfs,
-                        existing={i: p for i, p in enumerate(tracked_paths)}, auto_detect_new=False)
+                        existing={i: p for i, p in enumerate(tracked_paths)}, auto_detect_new=False,
+                        changed=set(healed_kfs))
                     tracked_paths = [result.mask_paths[i] for i in range(n_src)]
-                    if is_alpha_stream:
+                    if is_alpha_stream and healed_kfs:
                         alpha_or_mask_paths[:] = _render_video_alpha(merged_kfs)
                     else:
                         alpha_or_mask_paths[:] = tracked_paths

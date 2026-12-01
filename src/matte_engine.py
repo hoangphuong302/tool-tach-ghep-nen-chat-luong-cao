@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, nullcontext
+from functools import lru_cache
 from math import ceil
 from pathlib import Path
 from typing import Dict, List
@@ -13,8 +14,200 @@ from src.keyframe_tracker import TrackingCancelled
 from src.video_io import load_mask
 
 
+@lru_cache(maxsize=64)
 def _kernel(radius: int) -> np.ndarray:
-    return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
+    k.setflags(write=False)
+    return k
+
+
+@lru_cache(maxsize=64)
+def _opposing_kernels(radius: int) -> tuple[np.ndarray, ...]:
+    straight = np.ones((1, 2 * radius + 1), dtype=np.uint8)
+    diagonal = np.eye(2 * round(radius / np.sqrt(2)) + 1, dtype=np.uint8)
+    kernels = (straight, straight.T.copy(), diagonal, np.fliplr(diagonal).copy())
+    for k in kernels:
+        k.setflags(write=False)
+    return kernels
+
+
+@lru_cache(maxsize=128)
+def _kernel_decomp(radius: int):
+    k = _kernel(radius)
+    strips = []
+    h = k.shape[0]
+    prev = None
+    y0 = 0
+    for row in range(h):
+        cols = np.flatnonzero(k[row])
+        span = (int(cols[0]) - radius, int(cols[-1]) - radius)
+        if span != prev:
+            if prev is not None:
+                strips.append((y0 - radius, row - 1 - radius, prev[0], prev[1]))
+            y0 = row
+            prev = span
+    strips.append((y0 - radius, h - 1 - radius, prev[0], prev[1]))
+
+    hws = [int(np.flatnonzero(k[radius - row])[-1]) - radius for row in range(radius + 1)]
+    best_area, best_rect = -1, (0, 0, 0, 0)
+    for ry in range(radius + 1):
+        rx = min(hws[:ry + 1])
+        area = (2 * ry + 1) * (2 * rx + 1)
+        if area > best_area:
+            best_area, best_rect = area, (-ry, ry, -rx, rx)
+    inscribed = [best_rect]
+    for frac in (0.88, 0.45):
+        ry = max(0, int(round(frac * radius)))
+        rx = min(hws[:ry + 1])
+        inscribed.append((-ry, ry, -rx, rx))
+    inscribed = tuple(dict.fromkeys(inscribed))
+    ky, kx = np.nonzero(k)
+    dy0, dy1, dx0, dx1 = inscribed[0]
+    inscribed_k = np.ones((dy1 - dy0 + 1, dx1 - dx0 + 1), dtype=np.uint8)
+    bbox_k = np.ones((2 * radius + 1, 2 * radius + 1), dtype=np.uint8)
+    inscribed_k.setflags(write=False)
+    bbox_k.setflags(write=False)
+    return (
+        tuple(strips),
+        inscribed,
+        (ky - radius).astype(np.int32),
+        (kx - radius).astype(np.int32),
+        inscribed_k,
+        bbox_k,
+    )
+
+
+def _find_nonzero_yx(mask_u8: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    pts = cv2.findNonZero(mask_u8)
+    if pts is None:
+        empty = np.empty(0, dtype=np.int32)
+        return empty, empty
+    pts = pts.reshape(-1, 2)
+    return pts[:, 1], pts[:, 0]
+
+
+def _rect_any(ii: np.ndarray, rh: int, rw: int, ly: np.ndarray, lx: np.ndarray, dy0: int, dy1: int, dx0: int, dx1: int) -> np.ndarray:
+    y0 = np.clip(ly + dy0, 0, rh)
+    y1 = np.clip(ly + dy1 + 1, 0, rh)
+    x0 = np.clip(lx + dx0, 0, rw)
+    x1 = np.clip(lx + dx1 + 1, 0, rw)
+    return (ii[y1, x1] - ii[y0, x1] - ii[y1, x0] + ii[y0, x0]) > 0
+
+
+def _dilate_centers_at_points(
+    centers: np.ndarray,
+    radius: int,
+    ry_pts: np.ndarray,
+    rx_pts: np.ndarray,
+    y0: int,
+    x0: int,
+    rem: np.ndarray,
+    res: np.ndarray,
+) -> np.ndarray:
+    """Evaluate cv2.dilate(centers, _kernel(radius))[ry_pts-y0, rx_pts-x0] > 0 into res[rem]."""
+    if not cv2.countNonZero(centers):
+        return res
+    rh, rw = centers.shape
+    ly = (ry_pts - y0).astype(np.int32, copy=False)
+    lx = (rx_pts - x0).astype(np.int32, copy=False)
+    if radius <= 10 or (radius <= 14 and len(rem) > 20_000):
+        dil = cv2.dilate(centers, _kernel(radius))
+        res[rem] = dil[ly, lx] > 0
+        return res
+
+    strips, inscribed, ky, kx, inscribed_k, bbox_k = _kernel_decomp(radius)
+    dil_in = cv2.dilate(centers, inscribed_k)
+    hit = dil_in[ly, lx] > 0
+    if hit.any():
+        res[rem[hit]] = True
+        keep = ~hit
+        rem = rem[keep]
+        if len(rem) == 0:
+            return res
+        ly, lx = ly[keep], lx[keep]
+
+    dil_out = cv2.dilate(centers, bbox_k)
+    possible = dil_out[ly, lx] > 0
+    rem = rem[possible]
+    if len(rem) == 0:
+        return res
+    ly, lx = ly[possible], lx[possible]
+
+    if len(rem) * len(ky) <= 250_000:
+        py = ly[:, None] + ky[None, :]
+        px = lx[:, None] + kx[None, :]
+        valid = (py >= 0) & (py < rh) & (px >= 0) & (px < rw)
+        hit = (valid & (centers[np.clip(py, 0, rh - 1), np.clip(px, 0, rw - 1)] > 0)).any(axis=1)
+        res[rem[hit]] = True
+        return res
+
+    if len(rem) > 15_000:
+        dil = cv2.dilate(centers, _kernel(radius))
+        res[rem] = dil[ly, lx] > 0
+        return res
+
+    ii = cv2.integral(centers, sdepth=cv2.CV_32S)
+    for dy0, dy1, dx0, dx1 in inscribed[1:]:
+        hit = _rect_any(ii, rh, rw, ly, lx, dy0, dy1, dx0, dx1)
+        if hit.any():
+            res[rem[hit]] = True
+            keep = ~hit
+            rem = rem[keep]
+            if len(rem) == 0:
+                return res
+            ly, lx = ly[keep], lx[keep]
+    for dy0, dy1, dx0, dx1 in strips:
+        hit = _rect_any(ii, rh, rw, ly, lx, dy0, dy1, dx0, dx1)
+        if hit.any():
+            res[rem[hit]] = True
+            keep = ~hit
+            rem = rem[keep]
+            if len(rem) == 0:
+                return res
+            ly, lx = ly[keep], lx[keep]
+    return res
+
+
+def _cmp_gt_u8(arr: np.ndarray, val: float) -> np.ndarray:
+    if arr.size == 1:
+        return (arr > val).astype(np.uint8)
+    return cv2.compare(arr, val, cv2.CMP_GT)
+
+
+def _cmp_le_bool(arr: np.ndarray, val: float) -> np.ndarray:
+    if arr.size == 1:
+        return arr <= val
+    return cv2.compare(arr, val, cv2.CMP_LE) > 0
+
+
+def _fits_disc_pts(distance: np.ndarray, radius: int, qy: np.ndarray, qx: np.ndarray) -> np.ndarray:
+    """Exact bit-identical evaluation of _fits_disc(distance, radius)[qy, qx]."""
+    if len(qy) == 0:
+        return np.empty(0, dtype=bool)
+    res = distance[qy, qx] > radius
+    if radius <= 0:
+        return res
+    rem = np.flatnonzero(~res)
+    if len(rem) == 0:
+        return res
+    H, W = distance.shape
+    ry_pts, rx_pts = qy[rem], qx[rem]
+    _, _, ky, kx, _, _ = _kernel_decomp(radius)
+    y0, y1 = max(0, int(ry_pts.min()) - radius), min(H, int(ry_pts.max()) + radius + 1)
+    x0, x1 = max(0, int(rx_pts.min()) - radius), min(W, int(rx_pts.max()) + radius + 1)
+    rh, rw = y1 - y0, x1 - x0
+
+    if len(rem) * len(ky) <= 250_000 and len(rem) * len(ky) * 4 < rh * rw:
+        py = ry_pts[:, None] + ky[None, :]
+        px = rx_pts[:, None] + kx[None, :]
+        valid = (py >= 0) & (py < H) & (px >= 0) & (px < W)
+        hit = (valid & (distance[np.clip(py, 0, H - 1), np.clip(px, 0, W - 1)] > radius)).any(axis=1)
+        res[rem[hit]] = True
+        return res
+
+    roi = distance[y0:y1, x0:x1]
+    centers = _cmp_gt_u8(roi, float(radius)) if rh * rw <= 8_000_000 else (roi > radius).astype(np.uint8)
+    return _dilate_centers_at_points(centers, radius, ry_pts, rx_pts, y0, x0, rem, res)
 
 
 def _distance(region: np.ndarray) -> np.ndarray:
@@ -88,8 +281,75 @@ def cap_alpha_to_tracked_mask(alpha: np.ndarray, tracked_mask: np.ndarray, radiu
 
 def _fits_disc(distance: np.ndarray, radius: int) -> np.ndarray:
     # Open with a disc by expanding the set of valid disc centers.
-    centers = (distance > radius).astype(np.uint8)
+    centers = _cmp_gt_u8(distance, float(radius))
     return cv2.dilate(centers, _kernel(radius)) > 0
+
+
+def _edge_band_roi(
+    distance: np.ndarray,
+    base_radius: int,
+    expand_mask: np.ndarray | None,
+    delta: int,
+    active: np.ndarray,
+    minimum: int,
+    limit: int,
+    exclude_gt_min: np.ndarray | None = None,
+) -> np.ndarray:
+    if expand_mask is None or base_radius >= minimum:
+        base_lim = min(base_radius, minimum)
+        band = active & _cmp_le_bool(distance, float(base_lim))
+    else:
+        le_base = _cmp_le_bool(distance, float(base_radius))
+        le_exp = _cmp_le_bool(distance, float(min(base_radius + delta, minimum)))
+        band = active & (le_base | (expand_mask & le_exp))
+
+    if limit <= minimum:
+        return band
+
+    le_base = _cmp_le_bool(distance, float(base_radius))
+    if expand_mask is None:
+        le_width = le_base
+    else:
+        le_exp = _cmp_le_bool(distance, float(base_radius + delta))
+        le_width = le_base | (expand_mask & le_exp)
+
+    cand = active & ~band & le_width
+    if exclude_gt_min is not None:
+        cand &= ~exclude_gt_min
+    cy, cx = _find_nonzero_yx(cand.view(np.uint8))
+    if len(cy) == 0:
+        return band
+
+    d_pts = distance[cy, cx]
+    if expand_mask is None:
+        r_pts: np.ndarray | int = base_radius
+    else:
+        r_pts = np.where(expand_mask[cy, cx], base_radius + delta, base_radius).astype(np.int16)
+
+    for width in range(minimum + 2, limit + 2, 2):
+        width = min(width, limit)
+        if isinstance(r_pts, int):
+            elig = d_pts <= min(r_pts, width)
+        else:
+            elig = d_pts <= np.minimum(r_pts, width)
+        if not elig.any():
+            continue
+        e_idx = np.flatnonzero(elig)
+        diameter_radius = ceil(width / 0.7)
+        hit = _fits_disc_pts(distance, diameter_radius, cy[e_idx], cx[e_idx])
+        if hit.any():
+            h_idx = e_idx[hit]
+            band[cy[h_idx], cx[h_idx]] = True
+            keep = np.ones(len(cy), dtype=bool)
+            keep[h_idx] = False
+            cy = cy[keep]
+            cx = cx[keep]
+            if len(cy) == 0:
+                break
+            d_pts = d_pts[keep]
+            if not isinstance(r_pts, int):
+                r_pts = r_pts[keep]
+    return band
 
 
 def _edge_band(distance: np.ndarray, radius: np.ndarray, minimum: int) -> np.ndarray:
@@ -98,10 +358,30 @@ def _edge_band(distance: np.ndarray, radius: np.ndarray, minimum: int) -> np.nda
     # even on the side of a region that is wide enough for the full band.
     band = distance <= np.minimum(radius, minimum)
     limit = int(radius.max())
+    if limit <= minimum:
+        return band
+    cand = ~band & (distance <= radius)
+    cy, cx = _find_nonzero_yx(cand.view(np.uint8))
+    if len(cy) == 0:
+        return band
+    d_pts = distance[cy, cx]
+    r_pts = radius[cy, cx]
     for width in range(minimum + 2, limit + 2, 2):
         width = min(width, limit)
-        diameter_radius = ceil(width / 0.7)
-        band |= (distance <= np.minimum(radius, width)) & _fits_disc(distance, diameter_radius)
+        elig = d_pts <= np.minimum(r_pts, width)
+        if not elig.any():
+            continue
+        e_idx = np.flatnonzero(elig)
+        hit = _fits_disc_pts(distance, ceil(width / 0.7), cy[e_idx], cx[e_idx])
+        if hit.any():
+            h_idx = e_idx[hit]
+            band[cy[h_idx], cx[h_idx]] = True
+            keep = np.ones(len(cy), dtype=bool)
+            keep[h_idx] = False
+            cy, cx = cy[keep], cx[keep]
+            if len(cy) == 0:
+                break
+            d_pts, r_pts = d_pts[keep], r_pts[keep]
     return band
 
 
@@ -110,10 +390,8 @@ def _band_radius(shape: tuple[int, int]) -> int:
 
 
 def _opposing_edges(padded_mask: np.ndarray, radius: int) -> np.ndarray:
-    straight = np.ones((1, 2 * radius + 1), dtype=np.uint8)
-    diagonal = np.eye(2 * round(radius / np.sqrt(2)) + 1, dtype=np.uint8)
     enclosed = np.zeros_like(padded_mask)
-    for kernel in (straight, straight.T, diagonal, np.fliplr(diagonal)):
+    for kernel in _opposing_kernels(radius):
         enclosed |= cv2.morphologyEx(padded_mask, cv2.MORPH_CLOSE, kernel)
     return enclosed
 
@@ -121,39 +399,125 @@ def _opposing_edges(padded_mask: np.ndarray, radius: int) -> np.ndarray:
 def _trimap_geometry(mask_u8, confidence, band_px):
     mask = (np.asarray(mask_u8) > 0).astype(np.uint8)
     radius = _band_radius(mask.shape) if band_px is None else max(0, int(band_px))
-    if radius == 0 or not mask.any() or mask.all():
+    h, w = mask.shape
+    nz = cv2.countNonZero(mask)
+    if radius == 0 or nz == 0 or nz == h * w:
         return mask * 255, None, None, None
 
-    foreground = mask.astype(bool)
-    outside = _distance(1 - mask)
-    inside = _distance(mask)
-    close_radius = round(0.04 * np.hypot(*mask.shape))
+    foreground = mask.view(bool)
+    fx0, fy0, fw, fh = cv2.boundingRect(mask)
+    fx1, fy1 = fx0 + fw, fy0 + fh
+
+    close_radius = round(0.04 * np.hypot(h, w))
     narrow_radius = max(10, radius)
     padding = max(close_radius, narrow_radius)
-    crop = np.s_[padding:padding + mask.shape[0], padding:padding + mask.shape[1]]
-    # Replicate frame edges through both passes of the closing.
-    padded = cv2.copyMakeBorder(mask, padding, padding, padding, padding, cv2.BORDER_REPLICATE)
-    dilation = (_distance(1 - padded) <= close_radius).astype(np.uint8)
-    closed_distance = _distance(dilation)[crop]
-    recess = ~foreground & (closed_distance > close_radius)
-    # A disc from an open mouth can reach the first pixels of a channel
-    # even when opposing edges make the channel locally narrow.
-    across_channel = _opposing_edges(padded, narrow_radius)[crop] > 0
-    narrow_background = ~foreground & (across_channel | ~_fits_disc(outside, narrow_radius))
+    delta = max(1, radius // 2)
+    max_width = radius + (delta if confidence is not None else 0)
 
-    width = np.full(mask.shape, radius, dtype=np.int16)
+    # Inside distance is identically 0 outside [fy0:fy1, fx0:fx1]; 2px zero guard
+    # preserves exact DIST_MASK_5 chamfer values on interior sides.
+    iy0, iy1 = max(0, fy0 - 2), min(h, fy1 + 2)
+    ix0, ix1 = max(0, fx0 - 2), min(w, fx1 + 2)
+    inside_roi = _distance(mask[iy0:iy1, ix0:ix1])
+
+    # Both recess and across_channel are mathematically guaranteed False outside [fy0:fy1, fx0:fx1].
+    # Build only the needed ROI of the replicated-border mask.
+    op_margin = 2 * narrow_radius
+    pad_need = max(close_radius + 2, op_margin)
+    ry0 = -padding if fy0 == 0 else max(-padding, fy0 - pad_need)
+    ry1 = h + padding if fy1 == h else min(h + padding, fy1 + pad_need)
+    rx0 = -padding if fx0 == 0 else max(-padding, fx0 - pad_need)
+    rx1 = w + padding if fx1 == w else min(w + padding, fx1 + pad_need)
+    sy0, sy1 = max(0, ry0), min(h, ry1)
+    sx0, sx1 = max(0, rx0), min(w, rx1)
+    padded_roi = cv2.copyMakeBorder(
+        mask[sy0:sy1, sx0:sx1],
+        sy0 - ry0, ry1 - sy1, sx0 - rx0, rx1 - sx1,
+        cv2.BORDER_REPLICATE,
+    )
+    fg_in_pad = np.s_[fy0 - ry0:fy1 - ry0, fx0 - rx0:fx1 - rx0]
+    fg_crop = foreground[fy0:fy1, fx0:fx1]
+
+    pad_outside = _distance(cv2.bitwise_xor(padded_roi, 1))
+    dilation_roi = cv2.compare(pad_outside, float(close_radius), cv2.CMP_LE)
+    closed_distance_fg = _distance(dilation_roi)[fg_in_pad]
+    recess_fg = ~fg_crop & (_cmp_gt_u8(closed_distance_fg, float(close_radius)) > 0)
+
+    # Outside distance ROI padded enough so all outer-band & narrow-disc queries stay exact.
+    # Reuse pad_outside directly whenever [oy0:oy1, ox0:ox1] lies inside [ry0:ry1, rx0:rx1]
+    # (BORDER_REPLICATE outside pixels are always farther than the corresponding border pixel).
+    pad_out = max(max_width + ceil(max_width / 0.7), 2 * narrow_radius) + 4
+    oy0, oy1 = max(0, fy0 - pad_out), min(h, fy1 + pad_out)
+    ox0, ox1 = max(0, fx0 - pad_out), min(w, fx1 + pad_out)
+    if ry0 <= oy0 and ry1 >= oy1 and rx0 <= ox0 and rx1 >= ox1:
+        outside_roi = pad_outside[oy0 - ry0:oy1 - ry0, ox0 - rx0:ox1 - rx0]
+    else:
+        outside_roi = _distance(cv2.bitwise_xor(mask[oy0:oy1, ox0:ox1], 1))
+
+    # Tighter sub-slice of padded_roi for 1D morphological closing of radius narrow_radius.
+    opy0 = max(ry0, fy0 - op_margin)
+    opy1 = min(ry1, fy1 + op_margin)
+    opx0 = max(rx0, fx0 - op_margin)
+    opx1 = min(rx1, fx1 + op_margin)
+    op_roi = padded_roi[opy0 - ry0:opy1 - ry0, opx0 - rx0:opx1 - rx0]
+    fg_in_op = np.s_[fy0 - opy0:fy1 - opy0, fx0 - opx0:fx1 - opx0]
+    across_fg = _opposing_edges(op_roi, narrow_radius)[fg_in_op] > 0
+
+    # Assemble narrow_background and recess inside [oy0:oy1, ox0:ox1].
+    fg_o = foreground[oy0:oy1, ox0:ox1]
+    fg_in_o = np.s_[fy0 - oy0:fy1 - oy0, fx0 - ox0:fx1 - ox0]
+    recess_o = np.zeros((oy1 - oy0, ox1 - ox0), dtype=bool)
+    recess_o[fg_in_o] = recess_fg
+    narrow_bg_o = np.zeros((oy1 - oy0, ox1 - ox0), dtype=bool)
+    narrow_bg_o[fg_in_o] = ~fg_crop & across_fg
+    # ~_fits_disc(outside, narrow_radius) can only be True where outside <= narrow_radius.
+    nb_cand = ~fg_o & ~narrow_bg_o & _cmp_le_bool(outside_roi, float(narrow_radius))
+    ny, nx = _find_nonzero_yx(nb_cand.view(np.uint8))
+    if len(ny):
+        fits_nb = _fits_disc_pts(outside_roi, narrow_radius, ny, nx)
+        narrow_bg_o[ny[~fits_nb], nx[~fits_nb]] = True
+
+    limit = radius
+    expand_o: np.ndarray | None = None
+    expand_i: np.ndarray | None = None
     if confidence is not None:
-        expand = (np.asarray(confidence) < 0.5) & ~recess & ~narrow_background
-        width[expand] += max(1, radius // 2)
-    inner_band = foreground & _edge_band(inside, width, 1)
-    outer_band = ~foreground & _edge_band(outside, width, 2)
-    outer_band &= ~((recess | narrow_background) & (outside > 2))
-    trimap = np.where(inner_band | outer_band, 128, mask * 255).astype(np.uint8)
+        low_conf = np.asarray(confidence) < 0.5
+        if cv2.countNonZero(low_conf.view(np.uint8)):
+            cand_expand_o = low_conf[oy0:oy1, ox0:ox1] & ~recess_o & ~narrow_bg_o
+            if cv2.countNonZero(cand_expand_o.view(np.uint8)):
+                limit = radius + delta
+                expand_o = cand_expand_o
+                expand_i = expand_o[iy0 - oy0:iy1 - oy0, ix0 - ox0:ix1 - ox0]
+            elif cv2.countNonZero(low_conf.view(np.uint8)) > cv2.countNonZero(
+                low_conf[oy0:oy1, ox0:ox1].view(np.uint8)
+            ):
+                # Rare edge case: low_conf only exists outside [oy0:oy1, ox0:ox1],
+                # which still raises width.max() in the original loop.
+                limit = radius + delta
+
+    fg_i = foreground[iy0:iy1, ix0:ix1]
+    inner_band_i = _edge_band_roi(inside_roi, radius, expand_i, delta, fg_i, 1, limit)
+    outer_band_o = _edge_band_roi(
+        outside_roi, radius, expand_o, delta, ~fg_o, 2, limit, exclude_gt_min=(recess_o | narrow_bg_o)
+    )
+
+    trimap = mask * 255
+    trimap[iy0:iy1, ix0:ix1][inner_band_i] = 128
+    trimap[oy0:oy1, ox0:ox1][outer_band_o] = 128
+
     # Keep fractional coverage in the two-pixel edge of a narrow channel,
     # tapering towards clear background instead of accepting opaque fills.
-    protected_edge = outer_band & narrow_background
-    edge_ceiling = np.maximum(0.0, (3.0 - outside[protected_edge]) / 6.0)
-    thin_foreground_edge = inner_band & ~_fits_disc(inside, 4)
+    protected_o = outer_band_o & narrow_bg_o
+    protected_edge = np.zeros((h, w), dtype=bool)
+    protected_edge[oy0:oy1, ox0:ox1] = protected_o
+    edge_ceiling = np.maximum(0.0, (3.0 - outside_roi[protected_o]) / 6.0)
+
+    thin_foreground_edge = np.zeros((h, w), dtype=bool)
+    thin_cand = inner_band_i & _cmp_le_bool(inside_roi, 4.0)
+    ty, tx = _find_nonzero_yx(thin_cand.view(np.uint8))
+    if len(ty):
+        fits_thin = _fits_disc_pts(inside_roi, 4, ty, tx)
+        thin_foreground_edge[ty[~fits_thin] + iy0, tx[~fits_thin] + ix0] = True
     return trimap, protected_edge, edge_ceiling, thin_foreground_edge
 
 
@@ -164,7 +528,54 @@ def build_trimap(mask_u8, confidence=None, band_px=None) -> np.ndarray:
 
 
 def constrain_alpha(alpha: np.ndarray, trimap: np.ndarray) -> np.ndarray:
-    return np.where(trimap == 255, 1.0, np.where(trimap == 0, 0.0, np.clip(alpha, 0.0, 1.0))).astype(np.float32)
+    out = np.zeros(alpha.shape, dtype=np.float32)
+    out[trimap == 255] = 1.0
+    band = (trimap != 0) & (trimap != 255)
+    if band.any():
+        out[band] = np.clip(alpha[band], 0.0, 1.0)
+    return out
+
+
+def _motion_confidence(frame: np.ndarray, mask: np.ndarray, prev_mask: np.ndarray, radius: int) -> np.ndarray | None:
+    changed = cv2.absdiff(mask, prev_mask)
+    if not cv2.countNonZero(changed):
+        return None
+    h, w = mask.shape
+    cx, cy, cw, ch = cv2.boundingRect(changed)
+    ly0, ly1 = max(0, cy - 1), min(h, cy + ch + 1)
+    lx0, lx1 = max(0, cx - 1), min(w, cx + cw + 1)
+    large_change_roi = cv2.erode(changed[ly0:ly1, lx0:lx1], _kernel(1))
+    if not cv2.countNonZero(large_change_roi):
+        return None
+
+    bx, by, bw, bh = cv2.boundingRect(large_change_roi)
+    y0, y1 = ly0 + by, ly0 + by + bh
+    x0, x1 = lx0 + bx, lx0 + bx + bw
+    wide_r = radius + max(1, radius // 2)
+    wide_k = _kernel(wide_r)
+    my0, my1 = max(0, y0 - wide_r), min(h, y1 + wide_r)
+    mx0, mx1 = max(0, x0 - wide_r), min(w, x1 + wide_r)
+
+    lc_buf = np.zeros((my1 - my0, mx1 - mx0), dtype=np.uint8)
+    lc_buf[y0 - my0:y1 - my0, x0 - mx0:x1 - mx0] = large_change_roi[by:by + bh, bx:bx + bw]
+    motion_roi = cv2.dilate(lc_buf, wide_k)
+
+    sy0, sy1 = max(0, my0 - wide_r), min(h, my1 + wide_r)
+    sx0, sx1 = max(0, mx0 - wide_r), min(w, mx1 + wide_r)
+    gy0, gy1 = max(0, sy0 - 1), min(h, sy1 + 1)
+    gx0, gx1 = max(0, sx0 - 1), min(w, sx1 + 1)
+    gray_roi = cv2.cvtColor(frame[gy0:gy1, gx0:gx1], cv2.COLOR_BGR2GRAY)
+    dx = cv2.Sobel(gray_roi, cv2.CV_16S, 1, 0)
+    dy = cv2.Sobel(gray_roi, cv2.CV_16S, 0, 1)
+    sub = np.s_[sy0 - gy0:sy1 - gy0, sx0 - gx0:sx1 - gx0]
+    strong_edge = ((np.abs(dx[sub]) + np.abs(dy[sub])) >= 80).view(np.uint8)
+    has_edge = cv2.dilate(strong_edge, wide_k)[my0 - sy0:my1 - sy0, mx0 - sx0:mx1 - sx0]
+    low_conf_roi = (motion_roi > 0) & (has_edge == 0)
+    if not cv2.countNonZero(low_conf_roi.view(np.uint8)):
+        return None
+    confidence = np.ones((h, w), dtype=bool)
+    confidence[my0:my1, mx0:mx1] = ~low_conf_roi
+    return confidence
 
 
 def _limit_thin_edges(alpha, protected_edge, edge_ceiling, thin_foreground_edge):
@@ -227,27 +638,21 @@ def guided_video_matte(
                         raw = matte_fn(index, frame, mask)
 
                 radius = _band_radius(mask.shape)
-                confidence = None
-                if prev_mask is not None:
-                    changed = cv2.absdiff(mask, prev_mask)
-                    large_change = cv2.erode(changed, _kernel(1))
-                    if large_change.any():
-                        wide_kernel = _kernel(radius + max(1, radius // 2))
-                        motion = cv2.dilate(large_change, wide_kernel) > 0
-                        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                        dx = cv2.Sobel(gray, cv2.CV_16S, 1, 0)
-                        dy = cv2.Sobel(gray, cv2.CV_16S, 0, 1)
-                        edge_strength = cv2.dilate(np.abs(dx) + np.abs(dy), wide_kernel)
-                        confidence = ~(motion & (edge_strength < 80))
+                confidence = _motion_confidence(frame, mask, prev_mask, radius) if prev_mask is not None else None
                 trimap, *edge_limits = _trimap_geometry(mask, confidence, radius)
                 alpha = constrain_alpha(raw, trimap)
                 if prev_alpha is not None:
-                    change = cv2.absdiff(frame, prev_frame).max(axis=2)
-                    still_band = (trimap == 128) & (prev_trimap == 128) & (mask == prev_mask) & (change < 6)
+                    still_cand = (trimap == 128) & (prev_trimap == 128) & (mask == prev_mask)
                     if confidence is not None:
-                        still_band &= confidence
-                    weight = (6 - change[still_band]) / 6
-                    alpha[still_band] += weight * (prev_alpha[still_band] - alpha[still_band])
+                        still_cand &= confidence
+                    sy, sx = _find_nonzero_yx(still_cand.view(np.uint8))
+                    if len(sy):
+                        diff = cv2.absdiff(frame[sy, sx], prev_frame[sy, sx]).max(axis=1)
+                        keep = diff < 6
+                        if keep.any():
+                            ky, kx = sy[keep], sx[keep]
+                            weight = (6 - diff[keep]) / 6
+                            alpha[ky, kx] += weight * (prev_alpha[ky, kx] - alpha[ky, kx])
                 _limit_thin_edges(alpha, *edge_limits)
                 prev_frame, prev_mask, prev_alpha, prev_trimap = frame, mask, alpha, trimap
 

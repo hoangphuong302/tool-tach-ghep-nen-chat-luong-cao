@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import tempfile
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Iterable, Optional
 
 import cv2
 import numpy as np
@@ -44,6 +46,8 @@ class _Pocket:
 
 _MIN_POCKET_FRACTION = 0.0003
 _MIN_KEYFRAME_GAP_FRACTION = 0.0005
+_FORWARD_CACHE_BYTES = 1_500_000_000
+_TRACK_IN_FLIGHT = 8
 
 
 def _frame(path):
@@ -121,6 +125,16 @@ def _probability(logits, shape):
         return logits.reshape(-1, *shape).amax(dim=0).float().sigmoid().cpu().numpy()
     maximum = np.asarray(logits, dtype=np.float32).reshape(-1, *shape).max(axis=0)
     return 1.0 / (1.0 + np.exp(-np.clip(maximum, -80, 80)))
+
+
+def _encode_forward(probability):
+    # Preserve exact 0.5 and the 0.97 protection cutoff in the uint16 code.
+    encoded = np.rint(probability * 65534).astype(np.uint16) + 1
+    cutoff = 1 + int(np.ceil(0.97 * 65534))
+    exact_high = probability >= 0.97
+    np.maximum(encoded, cutoff, out=encoded, where=exact_high)
+    np.minimum(encoded, cutoff - 1, out=encoded, where=~exact_high)
+    return encoded
 
 
 def _pocket_shape(shape):
@@ -653,6 +667,7 @@ def _sample_new_objects(
 def track_with_keyframes(
     frames_dir, out_dir, keyframes: Dict[int, np.ndarray], *, start=None, end=None,
     existing: Optional[Dict[int, Path]] = None, auto_detect_new=True, sample_step=6,
+    changed: Optional[Iterable[int]] = None,
     rejected_salient: Optional[Dict[int, np.ndarray]] = None,
     progress_cb=None, cancel_cb=None, predictor=None, saliency_fn=None, refine_fn=None,
     color_pocket_carve=False, frame_cb=None,
@@ -662,7 +677,11 @@ def track_with_keyframes(
     Foreground/background semantics come from the keyframes (fix wrong keyframes with
     `heal_keyframe_gaps`, which uses SAM2 negative prompts). Per-frame colour carving is
     off by default: it misreads light device bezels as background and speckles the edge.
+    With `changed`, retrack only segments adjacent to those keyframes and retain other
+    `existing` mask paths. This requires `auto_detect_new=False`.
     """
+    if changed is not None and auto_detect_new:
+        raise ValueError("changed requires auto_detect_new=False")
     cv2.setNumThreads(4)
     files = sorted(p for p in Path(frames_dir).iterdir() if p.suffix.lower() in {".jpg", ".jpeg", ".png"})
     paths = dict(existing or {})
@@ -731,7 +750,7 @@ def track_with_keyframes(
 
     def run_pass(scratch, progress_start, progress_end, changed=None):
         segments = list(_segments(keyframes, lo, hi, changed))
-        pending = set(keyframes) if changed is None else changed
+        pending = set(keyframes) if changed is None else keyframes.keys() & changed
         for idx in sorted(pending):
             if lo <= idx <= hi:
                 check_cancel()
@@ -739,27 +758,131 @@ def track_with_keyframes(
                 write_mask(idx, keyframes[idx])
 
         total = sum(last - first + 1 for _, _, first, last in segments)
-        written = 0
+        completed = 0
 
-        def flush(idx, window):
-            nonlocal written
+        def advance_progress(weight):
+            nonlocal completed
+            completed += weight
+            report(progress_start + (progress_end - progress_start) * completed / total,
+                   "Đang theo dõi khung hình")
+
+        def flush(idx, window, weight):
             check_cancel()
             if color_pocket_carve:
                 write_mask(idx, _vote_pockets(window, idx, pocket_shape))
             else:
                 write_mask(idx, window[idx][0])
-            written += 1
-            report(progress_start + (progress_end - progress_start) * written / total,
-                   "Đang theo dõi khung hình")
+            advance_progress(weight)
 
-        def propagate(start_idx, count, reverse):
-            output = predictor.propagate_in_video(
-                state, start_frame_idx=start_idx, max_frame_num_to_track=count, reverse=reverse,
-            )
-            for idx, _, logits in output:
+        def ordered_work(pool, work, tasks):
+            pending = deque()
+
+            def consume():
+                idx, future = pending.popleft()
+                while not future.done():
+                    check_cancel()
+                    wait((future,), timeout=0.05)
                 check_cancel()
-                if first <= idx <= last:
-                    yield idx, _probability(logits, shape)
+                return idx, future.result()
+
+            for task in tasks:
+                pending.append((task[0], pool.submit(work, *task)))
+                while pending and (len(pending) >= _TRACK_IN_FLIGHT or pending[0][1].done()):
+                    yield consume()
+            while pending:
+                yield consume()
+
+        def track_segment(pool, left, right, first, last, models_by_boundary):
+            bidirectional = left is not None and right is not None
+            cache_forward = (last - first + 1) * shape[0] * shape[1] * 2 < _FORWARD_CACHE_BYTES
+            forward_codes = {}
+
+            def propagate(start_idx, count, reverse):
+                output = predictor.propagate_in_video(
+                    state, start_frame_idx=start_idx, max_frame_num_to_track=count, reverse=reverse,
+                )
+                for idx, _, logits in output:
+                    check_cancel()
+                    if first <= idx <= last:
+                        yield idx, _probability(logits, shape)
+
+            def store_forward(idx, probability):
+                encoded = _encode_forward(probability)
+                if cache_forward:
+                    return encoded
+                if not cv2.imwrite(str(scratch / f"{idx:05d}.png"), encoded):
+                    raise OSError(f"Cannot write forward probability at frame {idx}")
+                return None
+
+            def process_frame(idx, probability, encoded):
+                bgr = _frame(files[idx])
+                diag = {"defer": True, "pockets": []}
+                flag = None
+                if bidirectional:
+                    if not cache_forward:
+                        temp_path = scratch / f"{idx:05d}.png"
+                        encoded = cv2.imread(str(temp_path), cv2.IMREAD_UNCHANGED)
+                        if encoded is not None:
+                            temp_path.unlink()
+                    if encoded is None:
+                        raise OSError(f"Missing forward probability at frame {idx}")
+                    forward = (encoded.astype(np.float32) - 1) / 65534.0
+                    if _iou(forward > 0.5, probability > 0.5) < 0.85:
+                        flag = "disagree"
+                    weight = (right - idx) / (right - left)
+                    if color_pocket_carve:
+                        nearest = min(models_by_boundary, key=lambda key: (abs(key - idx), key))
+                        models = models_by_boundary[nearest]
+                        mask = _merge_directions(forward, probability, weight, near_kernel, bgr, models, diag)
+                        _protect_consistent_foreground(diag["pockets"], mask, pocket_shape,
+                                                       (forward >= 0.97) & (probability >= 0.97))
+                    else:
+                        mask = (weight * forward + (1.0 - weight) * probability >= 0.5).astype(np.uint8)
+                        mask = _fill_mask_holes(mask, bgr=bgr)
+                else:
+                    mask = (probability >= 0.5).astype(np.uint8)
+                    if color_pocket_carve:
+                        models = models_by_boundary[left if right is None else right]
+                        carve_background_pockets(mask, bgr, *models, diag)
+                    mask = _fill_mask_holes(mask, bgr=bgr)
+                return mask, diag["pockets"], flag
+
+            if bidirectional:
+                for idx, encoded in ordered_work(pool, store_forward, propagate(left, right - left, False)):
+                    if cache_forward:
+                        forward_codes[idx] = encoded
+                    advance_progress(0.5)
+                tracked = propagate(right, right - left, True)
+            elif left is None:
+                tracked = propagate(right, right - first, True)
+            else:
+                tracked = propagate(left, last - left, False)
+
+            remaining = set(range(first, last + 1))
+
+            def track_tasks():
+                for idx, probability in tracked:
+                    remaining.remove(idx)
+                    yield idx, probability, forward_codes.pop(idx, None)
+
+            window = {}
+            offset = -3 if right is None else 3
+            weight = 0.5 if bidirectional else 1.0
+            for idx, (mask, pockets, flag) in ordered_work(pool, process_frame, track_tasks()):
+                result.flags.pop(idx, None)
+                if flag is not None:
+                    result.flags[idx] = flag
+                if len(window) == 7:
+                    del window[next(iter(window))]
+                window[idx] = (mask, pockets)
+                if idx + offset in window:
+                    flush(idx + offset, window, weight)
+            if remaining:
+                raise RuntimeError(f"Tracker skipped frames {first}–{last}")
+            for idx in window:
+                distance_from_end = last - idx if offset < 0 else idx - first
+                if distance_from_end < 3:
+                    flush(idx, window, weight)
 
         autocast = torch.autocast("cuda", dtype=torch.bfloat16) if device == "cuda" else nullcontext()
         with torch.inference_mode(), autocast:
@@ -769,76 +892,16 @@ def track_with_keyframes(
                 boundaries = [idx for idx in (left, right) if idx is not None]
                 _add_prompts(predictor, state, boundaries,
                              {idx: prepare_prompt(idx) for idx in boundaries}, diagonal)
-                if left is not None and right is not None:
-                    for idx, probability in propagate(left, right - left, False):
-                        # Preserve exact 0.5 and the 0.97 protection cutoff on disk.
-                        encoded = np.rint(probability * 65534).astype(np.uint16) + 1
-                        cutoff = 1 + int(np.ceil(0.97 * 65534))
-                        exact_high = probability >= 0.97
-                        np.maximum(encoded, cutoff, out=encoded, where=exact_high)
-                        np.minimum(encoded, cutoff - 1, out=encoded, where=~exact_high)
-                        if not cv2.imwrite(str(scratch / f"{idx:05d}.png"), encoded):
-                            raise OSError(f"Cannot write forward probability at frame {idx}")
-                    tracked = propagate(right, right - left, True)
-                elif left is None:
-                    tracked = propagate(right, right - first, True)
-                else:
-                    tracked = propagate(left, last - left, False)
-
-                remaining = set(range(first, last + 1))
-                window = {}
-                offset = -3 if right is None else 3
-                for idx, probability in tracked:
-                    remaining.remove(idx)
-                    result.flags.pop(idx, None)
-                    bgr = _frame(files[idx])
-                    nearest = min(boundaries, key=lambda key: (abs(key - idx), key))
-                    models = pocket_models[nearest]
-                    diag = {"defer": True}
-                    if not color_pocket_carve:
-                        if len(boundaries) == 2:
-                            temp_path = scratch / f"{idx:05d}.png"
-                            encoded = cv2.imread(str(temp_path), cv2.IMREAD_UNCHANGED)
-                            if encoded is None:
-                                raise OSError(f"Missing forward probability at frame {idx}")
-                            temp_path.unlink()
-                            forward = (encoded.astype(np.float32) - 1) / 65534.0
-                            if _iou(forward > 0.5, probability > 0.5) < 0.85:
-                                result.flags[idx] = "disagree"
-                            weight = (right - idx) / (right - left)
-                            mask = (weight * forward + (1.0 - weight) * probability >= 0.5).astype(np.uint8)
-                        else:
-                            mask = (probability >= 0.5).astype(np.uint8)
-                        mask = _fill_mask_holes(mask, bgr=bgr)
-                        diag["pockets"] = []
-                    elif len(boundaries) == 2:
-                        temp_path = scratch / f"{idx:05d}.png"
-                        encoded = cv2.imread(str(temp_path), cv2.IMREAD_UNCHANGED)
-                        if encoded is None:
-                            raise OSError(f"Missing forward probability at frame {idx}")
-                        temp_path.unlink()
-                        forward = (encoded.astype(np.float32) - 1) / 65534.0
-                        if _iou(forward > 0.5, probability > 0.5) < 0.85:
-                            result.flags[idx] = "disagree"
-                        weight = (right - idx) / (right - left)
-                        mask = _merge_directions(forward, probability, weight, near_kernel, bgr, models, diag)
-                        _protect_consistent_foreground(diag["pockets"], mask, pocket_shape,
-                                                       (forward >= 0.97) & (probability >= 0.97))
-                    else:
-                        mask = (probability >= 0.5).astype(np.uint8)
-                        carve_background_pockets(mask, bgr, *models, diag)
-                        mask = _fill_mask_holes(mask, bgr=bgr)
-                    if len(window) == 7:
-                        del window[next(iter(window))]
-                    window[idx] = (mask, diag["pockets"])
-                    if idx + offset in window:
-                        flush(idx + offset, window)
-                if remaining:
-                    raise RuntimeError(f"Tracker skipped frames {first}–{last}")
-                for idx in window:
-                    distance_from_end = last - idx if offset < 0 else idx - first
-                    if distance_from_end < 3:
-                        flush(idx, window)
+                pool = ThreadPoolExecutor(max_workers=4)
+                previous_cv_threads = cv2.getNumThreads()
+                try:
+                    # OpenCV's thread count is process-wide; change it outside the pool.
+                    cv2.setNumThreads(1)
+                    models_by_boundary = {idx: pocket_models[idx] for idx in boundaries}
+                    track_segment(pool, left, right, first, last, models_by_boundary)
+                finally:
+                    pool.shutdown(cancel_futures=True)
+                    cv2.setNumThreads(previous_cv_threads)
             # SAM2 stores memories for every visited frame. Drop them before saliency.
             if managed_predictor and segments:
                 predictor.reset_state(state)
@@ -867,7 +930,10 @@ def track_with_keyframes(
                     video_path=str(frames_dir), offload_video_to_cpu=True, offload_state_to_cpu=True,
                 )
 
-            run_pass(scratch, 0.0, 0.5 if auto_detect_new else 0.98)
+            if changed is None:
+                run_pass(scratch, 0.0, 0.5 if auto_detect_new else 0.98)
+            else:
+                run_pass(scratch, 0.0, 0.98, changed=set(changed))
             if auto_detect_new:
                 if saliency_fn is None:
                     from src.neural_matting import run_birefnet_matting
@@ -910,6 +976,8 @@ def track_with_keyframes(
                 areas[idx] = np.count_nonzero(load_mask(paths[idx]))
         for idx in range(lo, hi + 1):
             check_cancel()
+            if changed is not None and idx not in areas:
+                continue
             neighbors = [areas[frame_idx] for frame_idx in range(idx - 3, idx + 4) if frame_idx in areas]
             median = float(np.median(neighbors))
             if abs(areas[idx] - median) > 0.35 * median:
