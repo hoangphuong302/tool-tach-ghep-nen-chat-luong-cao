@@ -34,6 +34,11 @@ class RelightConfig:
     contour_relight_strength: float = 0.0     # Pixel-level 2.5D contour-normal brightening/shadowing & 3D depth (0..1)
     contour_relight_radius: int = 28          # Gradual inward contour shading transition width in px (4..72)
     sharpness_match_strength: float = 0.0     # Optical acutance / MTF sharpness match FG <-> BG (0..1)
+    # Scene white references (linear RGB, mean 1.0) of the SOURCE scene the foreground was shot in and
+    # of the NEW background scene. Callers pass temporally smoothed values; None -> estimated per frame.
+    scene_src_white_rgb: Optional[Tuple[float, float, float]] = None
+    scene_bg_white_rgb: Optional[Tuple[float, float, float]] = None
+    scene_whites_fixed: bool = False          # True: use the two values above as given (None = unavailable)
 
 
 @dataclass
@@ -382,6 +387,106 @@ def _estimate_illuminant_rgb(
     return np.clip(sog, 0.78, 1.28).astype(np.float32)
 
 
+_Y_WEIGHTS_RGB = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+_WHITE_TOP_PCT = 85.0
+# The ambient slider drives the physical illuminant adaptation over its full range; the older
+# statistical Lab exposure/cast heuristics keep their historic default ceiling.
+_LEGACY_AMBIENT_CAP = 0.25
+
+
+def estimate_scene_white_linear(
+    bgr_u8: np.ndarray,
+    exclude_mask: Optional[np.ndarray] = None,
+) -> Optional[np.ndarray]:
+    """
+    Estimate the scene illuminant as the linear-light RGB of its bright near-white surfaces
+    (paper, shirts, walls, desks), normalized to mean 1.0. Returns None when the frame holds
+    too few such references.
+
+    Candidates must sit near the Planckian/daylight locus in CIE Lab (|a*| small, b* anywhere
+    from cool blue to tungsten yellow), so skin (high a*), wood/brown albedo (dark) and saturated
+    objects are never mistaken for white, while a strongly tinted white (b* ~ +35 under tungsten)
+    still counts. Clipped pixels are skipped (a saturated channel hides the cast) and only the
+    brightest quarter of the candidates is used: real whites outshine beige walls and paper-like
+    albedo, so they carry the illuminant with the least surface-color contamination.
+    """
+    h, w = bgr_u8.shape[:2]
+    if min(h, w) > 240:
+        sc = 220.0 / float(min(h, w))
+        sw, sh = max(48, int(round(w * sc))), max(48, int(round(h * sc)))
+        small = cv2.resize(bgr_u8, (sw, sh), interpolation=cv2.INTER_AREA)
+    else:
+        small, sw, sh = bgr_u8, w, h
+    keep = np.ones((sh, sw), dtype=bool)
+    if exclude_mask is not None and exclude_mask.shape[:2] == (h, w):
+        ex = cv2.resize((exclude_mask > 0).astype(np.uint8), (sw, sh), interpolation=cv2.INTER_NEAREST)
+        ex = cv2.dilate(ex, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+        keep = ex == 0
+    lab = cv2.cvtColor(small, cv2.COLOR_BGR2LAB).astype(np.float32)
+    L = lab[..., 0]
+    a = lab[..., 1] - 128.0
+    b = lab[..., 2] - 128.0
+    unclipped = small.max(axis=2) < 250
+    # Illuminant whites lie near the Planckian locus: |a*| grows only slowly with |b*| (tungsten
+    # ~ a*+6 at b*+40). Skin (a*~15 at b*~16) and wood (a*~14 at b*~22) fall outside.
+    near_locus = np.abs(a) <= (6.0 + 0.12 * np.abs(b))
+    cand = keep & unclipped & (L >= 140.0) & near_locus & (b >= -40.0) & (b <= 55.0)
+    n_min = max(60, int(0.004 * sw * sh))
+    if int(np.count_nonzero(cand)) < n_min:
+        return None
+    l_cut = float(np.percentile(L[cand], _WHITE_TOP_PCT))
+    sel = cand & (L >= l_cut)
+    if int(np.count_nonzero(sel)) < n_min // 2:
+        sel = cand
+    lin = np.power(small[sel][:, ::-1].astype(np.float32) * (1.0 / 255.0), 2.2)
+    white = np.median(lin, axis=0).astype(np.float32)
+    if float(np.min(white)) <= 1e-4:
+        return None
+    return (white / float(np.mean(white))).astype(np.float32)
+
+
+def scene_illuminant_gains_bgr(
+    src_white_rgb: Optional[np.ndarray],
+    bg_white_rgb: Optional[np.ndarray],
+    strength: float,
+) -> Optional[np.ndarray]:
+    """
+    Von Kries chromatic adaptation from the source scene illuminant to the new background
+    illuminant, as linear-light per-channel gains in BGR order. Luminance of white is preserved
+    (exposure is handled by the tone stages). None when either reference is missing.
+    """
+    s = float(np.clip(strength, 0.0, 1.0))
+    if s <= 1e-3 or src_white_rgb is None or bg_white_rgb is None:
+        return None
+    src_w = np.asarray(src_white_rgb, dtype=np.float32)
+    bg_w = np.asarray(bg_white_rgb, dtype=np.float32)
+    g = np.power(np.clip(bg_w / np.maximum(src_w, 1e-4), 0.45, 2.2), s)
+    g = g * (float(src_w @ _Y_WEIGHTS_RGB) / max(float((src_w * g) @ _Y_WEIGHTS_RGB), 1e-6))
+    # Safety bound: an implied light change beyond ~2.7x R/B is more likely bright golden or beige
+    # albedo posing as white than a real illuminant shift.
+    return np.clip(g[::-1], 0.55, 1.7).astype(np.float32)
+
+
+def _resolve_scene_whites(
+    cfg: "RelightConfig",
+    src_full_bgr: Optional[np.ndarray],
+    bg_bgr: np.ndarray,
+    fg_mask_u8: np.ndarray,
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    src_w = getattr(cfg, "scene_src_white_rgb", None)
+    bg_w = getattr(cfg, "scene_bg_white_rgb", None)
+    if getattr(cfg, "scene_whites_fixed", False):
+        return (
+            np.asarray(src_w, dtype=np.float32) if src_w is not None else None,
+            np.asarray(bg_w, dtype=np.float32) if bg_w is not None else None,
+        )
+    src_w = np.asarray(src_w, dtype=np.float32) if src_w is not None else (
+        estimate_scene_white_linear(src_full_bgr, fg_mask_u8) if src_full_bgr is not None else None
+    )
+    bg_w = np.asarray(bg_w, dtype=np.float32) if bg_w is not None else estimate_scene_white_linear(bg_bgr)
+    return src_w, bg_w
+
+
 def analyze_pair_optical_signatures(
     fg_bgr: np.ndarray,
     bg_bgr: np.ndarray,
@@ -554,6 +659,7 @@ def _apply_unified_bidirectional_harmonize(
     fg_mask_u8: np.ndarray,
     profile: PairOpticalProfile,
     strength: float,
+    white_balance: bool = True,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
     Master Bidirectional FG <-> BG Harmonizer:
@@ -576,8 +682,11 @@ def _apply_unified_bidirectional_harmonize(
     fg_srgb_gain = np.clip(np.power(w_shared / np.maximum(w_fg_bgr, 1e-3), 0.90 * s), 0.74, 1.36).astype(np.float32)
     bg_srgb_gain = np.clip(np.power(w_shared / np.maximum(w_bg_bgr, 1e-3), 0.72 * s), 0.80, 1.26).astype(np.float32)
 
-    fg_out = np.clip(fg_f * fg_srgb_gain[None, None, :], 0.0, 1.0)
-    bg_out = np.clip(bg_f * bg_srgb_gain[None, None, :], 0.0, 1.0)
+    if white_balance:
+        fg_out = np.clip(fg_f * fg_srgb_gain[None, None, :], 0.0, 1.0)
+        bg_out = np.clip(bg_f * bg_srgb_gain[None, None, :], 0.0, 1.0)
+    else:
+        fg_out, bg_out = fg_f, bg_f
 
     # 2. Shadow-zone chromatic coupling: infuse subtle BG shadow warmth/coolness into FG shadows
     shd_a, shd_b = profile.bg_shd_ab
@@ -1073,6 +1182,7 @@ def _transfer_ambient_lab(
     src_full_bgr: Optional[np.ndarray],
     fg_mask: np.ndarray,
     strength: float,
+    transfer_chroma: bool = True,
 ) -> np.ndarray:
     """
     Full Multi-Zone Studio-to-Ambient Harmonization in CIE Lab:
@@ -1144,6 +1254,10 @@ def _transfer_ambient_lab(
     fg_lab[..., 0] = np.clip(L_harm, 0.0, 255.0)
 
     # 3. Chromatic warmth/coolness transfer: tightly bound 'a' channel so fingers NEVER turn red/magenta
+    if not transfer_chroma:
+        # Chromaticity is handled by the scene-illuminant Von Kries stage; the ring around the
+        # subject holds surface albedo (wood, walls), not the light color.
+        return cv2.cvtColor(fg_lab.astype(np.uint8), cv2.COLOR_LAB2BGR)
     sat_scale = 1.0 - 0.08 * strength
     a_shift = np.clip(float(new_bg_mean[1]) - 128.0, -6.0, 4.0) * (strength * 0.75)
     b_shift = np.clip(float(new_bg_mean[2]) - 128.0, -24.0, 26.0) * (strength * 0.85)
@@ -1585,6 +1699,7 @@ def _composite_with_relighting_cuda(
     screen_mask: Optional[np.ndarray],
     cfg: RelightConfig,
     frame_idx: Optional[int],
+    src_full_bgr: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """
     Fused PyTorch CUDA execution of the full Dual-Zone Relighting, Unified Bidirectional
@@ -1713,29 +1828,56 @@ def _composite_with_relighting_cuda(
 
         fg_t = orig_fg_t.clone()
 
-        # Stage 1: Legacy Ambient Color & Exposure Harmonization (fast GPU equivalent)
-        eff_ambient = float(np.clip(cfg.ambient_color_strength, 0.0, 1.0)) * (1.0 - 0.50 * uni_s)
+        # Scene illuminant (white reference) of the source scene and of the graded new background
+        illum_g: Optional[np.ndarray] = None
+        if float(cfg.ambient_color_strength) > 1e-3:
+            src_w, bg_w_ref = _resolve_scene_whites(cfg, src_full_bgr, bg_bgr, fg_mask_u8)
+            if bg_w_ref is not None and has_bg_grade:
+                sh_g = max(120, min(480, h // 2))
+                sw_g = max(120, int(round(w * (sh_g / float(h)))))
+                bg_graded_small = (
+                    F.interpolate(bg_t, size=(sh_g, sw_g), mode="area")
+                    .squeeze(0).permute(1, 2, 0).mul(255.0).clamp_(0, 255).byte().cpu().numpy()
+                )
+                w_raw = estimate_scene_white_linear(cv2.resize(bg_bgr, (sw_g, sh_g), interpolation=cv2.INTER_AREA))
+                w_grd = estimate_scene_white_linear(bg_graded_small)
+                if w_raw is not None and w_grd is not None:
+                    bg_w_ref = bg_w_ref * (w_grd / np.maximum(w_raw, 1e-4))
+                    bg_w_ref = bg_w_ref / float(np.mean(bg_w_ref))
+            illum_g = scene_illuminant_gains_bgr(src_w, bg_w_ref, float(cfg.ambient_color_strength))
+
+        # Stage 1: Ambient Color & Exposure Harmonization
+        eff_ambient = min(float(np.clip(cfg.ambient_color_strength, 0.0, 1.0)), _LEGACY_AMBIENT_CAP) * (1.0 - 0.50 * uni_s)
         if eff_ambient > 1e-3 and profile is not None:
-            # Gentle studio highlight compression + exposure/warmth alignment on GPU
+            # Gentle studio highlight compression when the foreground is brighter than the background
             y_fg = 0.114 * fg_t[:, 0:1] + 0.587 * fg_t[:, 1:2] + 0.299 * fg_t[:, 2:3]
             if profile.fg_p50 > profile.bg_p50 + 0.03:
                 over_hi = (y_fg - profile.fg_p50).clamp_(min=0.0)
                 y_comp = (y_fg - (0.18 * eff_ambient) * over_hi).clamp_(0.0, 1.0)
                 fg_t = (fg_t * (y_comp / y_fg.clamp(min=1e-3)).clamp_(0.72, 1.25)).clamp_(0.0, 1.0)
-            w_bg_b = np.clip(profile.bg_wb_rgb[::-1], 0.80, 1.25).astype(np.float32)
-            amb_g = np.clip(np.power(w_bg_b, 0.42 * eff_ambient), 0.84, 1.18).astype(np.float32)
-            fg_t = (fg_t * torch.from_numpy(amb_g).to("cuda").view(1, 3, 1, 1)).clamp_(0.0, 1.0)
+            if illum_g is None:
+                # Fallback when a scene has no white reference: legacy absolute BG cast transfer
+                w_bg_b = np.clip(profile.bg_wb_rgb[::-1], 0.80, 1.25).astype(np.float32)
+                amb_g = np.clip(np.power(w_bg_b, 0.42 * eff_ambient), 0.84, 1.18).astype(np.float32)
+                fg_t = (fg_t * torch.from_numpy(amb_g).to("cuda").view(1, 3, 1, 1)).clamp_(0.0, 1.0)
+        if illum_g is not None:
+            # Physical Von Kries adaptation in linear light: source illuminant -> new scene illuminant
+            g_t = torch.from_numpy(illum_g).to("cuda").view(1, 3, 1, 1)
+            fg_t = (fg_t.clamp_(0.0, 1.0).pow_(2.2) * g_t).clamp_(0.0, 1.0).pow_(1.0 / 2.2)
 
         # Stage 1A: Master Unified Bidirectional FG <-> BG Harmonization on GPU
         if uni_s > 1e-3 and profile is not None:
-            w_fg_bgr = np.clip(profile.fg_wb_rgb[::-1], 0.72, 1.38).astype(np.float32)
-            w_bg_bgr = np.clip(profile.bg_wb_rgb[::-1], 0.72, 1.38).astype(np.float32)
-            w_shared = np.power(w_bg_bgr, 0.68) * np.power(w_fg_bgr, 0.32)
-            w_shared = w_shared / max(float(np.mean(w_shared)), 1e-4)
-            fg_g = np.clip(np.power(w_shared / np.maximum(w_fg_bgr, 1e-3), 0.90 * uni_s), 0.74, 1.36).astype(np.float32)
-            bg_g = np.clip(np.power(w_shared / np.maximum(w_bg_bgr, 1e-3), 0.72 * uni_s), 0.80, 1.26).astype(np.float32)
-            fg_t = (fg_t * torch.from_numpy(fg_g).to("cuda").view(1, 3, 1, 1)).clamp_(0.0, 1.0)
-            bg_t = (bg_t * torch.from_numpy(bg_g).to("cuda").view(1, 3, 1, 1)).clamp_(0.0, 1.0)
+            if illum_g is None:
+                # White balance from object statistics only when no scene white reference exists;
+                # with measured scene whites the FG is already adapted and the chosen BG stays true.
+                w_fg_bgr = np.clip(profile.fg_wb_rgb[::-1], 0.72, 1.38).astype(np.float32)
+                w_bg_bgr = np.clip(profile.bg_wb_rgb[::-1], 0.72, 1.38).astype(np.float32)
+                w_shared = np.power(w_bg_bgr, 0.68) * np.power(w_fg_bgr, 0.32)
+                w_shared = w_shared / max(float(np.mean(w_shared)), 1e-4)
+                fg_g = np.clip(np.power(w_shared / np.maximum(w_fg_bgr, 1e-3), 0.90 * uni_s), 0.74, 1.36).astype(np.float32)
+                bg_g = np.clip(np.power(w_shared / np.maximum(w_bg_bgr, 1e-3), 0.72 * uni_s), 0.80, 1.26).astype(np.float32)
+                fg_t = (fg_t * torch.from_numpy(fg_g).to("cuda").view(1, 3, 1, 1)).clamp_(0.0, 1.0)
+                bg_t = (bg_t * torch.from_numpy(bg_g).to("cuda").view(1, 3, 1, 1)).clamp_(0.0, 1.0)
 
             shd_a, shd_b = profile.bg_shd_ab
             b_bias = float(np.clip(-shd_b * 0.0022, -0.055, 0.055)) * uni_s
@@ -1974,6 +2116,7 @@ def composite_with_relighting(
                 screen_mask=screen_mask,
                 cfg=cfg,
                 frame_idx=frame_idx,
+                src_full_bgr=src_full_bgr,
             )
         except Exception:
             pass
@@ -2005,6 +2148,7 @@ def composite_with_relighting(
     if need_screen_early:
         screen_mask = detect_emissive_screen_mask(fg_clean_bgr, fg_mask_u8)
 
+    bg_ungraded_bgr = bg_bgr
     # Stage 0: Background Color Grading & Reverse Light/Tone Match (BG -> Source)
     if (
         float(getattr(cfg, "bg_match_source_strength", 0.0)) > 1e-3
@@ -2039,14 +2183,29 @@ def composite_with_relighting(
 
     # Stage 1: CIE Lab Ambient Color Temperature & Exposure Harmonization
     # Gently scaled when unified Von Kries illuminant matching is active so colors stay crisp, not double-shifted.
-    eff_ambient = float(np.clip(cfg.ambient_color_strength, 0.0, 1.0)) * (1.0 - 0.50 * uni_s)
+    eff_ambient = min(float(np.clip(cfg.ambient_color_strength, 0.0, 1.0)), _LEGACY_AMBIENT_CAP) * (1.0 - 0.50 * uni_s)
+    illum_g: Optional[np.ndarray] = None
+    if float(cfg.ambient_color_strength) > 1e-3:
+        src_w, bg_w_ref = _resolve_scene_whites(cfg, src_full_bgr, bg_bgr, fg_mask_u8)
+        if bg_w_ref is not None and bg_ungraded_bgr is not bg_bgr:
+            w_raw = estimate_scene_white_linear(bg_ungraded_bgr)
+            w_grd = estimate_scene_white_linear(bg_bgr)
+            if w_raw is not None and w_grd is not None:
+                bg_w_ref = bg_w_ref * (w_grd / np.maximum(w_raw, 1e-4))
+                bg_w_ref = bg_w_ref / float(np.mean(bg_w_ref))
+        illum_g = scene_illuminant_gains_bgr(src_w, bg_w_ref, float(cfg.ambient_color_strength))
     fg_harmonized_bgr = _transfer_ambient_lab(
         fg_clean_bgr,
         bg_bgr,
         src_full_bgr,
         fg_mask_u8,
         strength=eff_ambient,
+        transfer_chroma=illum_g is None,
     )
+    if illum_g is not None:
+        # Physical Von Kries adaptation in linear light: source illuminant -> new scene illuminant
+        fg_lin_a = np.power(fg_harmonized_bgr.astype(np.float32) * (1.0 / 255.0), 2.2) * illum_g[None, None, :]
+        fg_harmonized_bgr = np.clip(np.power(np.clip(fg_lin_a, 0.0, 1.0), 1.0 / 2.2) * 255.0 + 0.5, 0, 255).astype(np.uint8)
 
     fg_f = fg_harmonized_bgr.astype(np.float32) * (1.0 / 255.0)
     orig_fg_f = fg_clean_bgr.astype(np.float32) * (1.0 / 255.0)
@@ -2055,7 +2214,9 @@ def composite_with_relighting(
 
     # Stage 1A: Master Unified Bidirectional FG <-> BG Harmonization (Illuminant WB, 3-Way Shadow Tone, Black Floor & Contrast)
     if uni_s > 1e-3 and profile is not None:
-        fg_f, bg_f = _apply_unified_bidirectional_harmonize(fg_f, bg_f, fg_mask_u8, profile, uni_s)
+        fg_f, bg_f = _apply_unified_bidirectional_harmonize(
+            fg_f, bg_f, fg_mask_u8, profile, uni_s, white_balance=illum_g is None
+        )
 
     # Stage 1B: Black-point & highlight tone-curve alignment (additional manual fine-tune)
     bp_strength = float(getattr(cfg, "black_point_match", 0.0)) * (1.0 - 0.55 * uni_s)

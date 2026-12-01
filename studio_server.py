@@ -14,6 +14,7 @@ import uuid
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from dataclasses import replace as dataclass_replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -58,6 +59,7 @@ from src.relight_harmonizer import (
     RelightConfig,
     composite_with_relighting,
     detect_emissive_screen_mask,
+    estimate_scene_white_linear,
     transform_background_frame,
 )
 from src.segmentation import (
@@ -196,6 +198,7 @@ class SessionState:
     matte_cache: OrderedDict = field(default_factory=OrderedDict)
     bg_cache: OrderedDict = field(default_factory=OrderedDict)
     comp_cache: OrderedDict = field(default_factory=OrderedDict)
+    scene_white_cache: Dict[Tuple[object, ...], Optional[np.ndarray]] = field(default_factory=dict)
     preview_auto_cache: OrderedDict = field(default_factory=OrderedDict)
     optical_profile_cache: Optional[Tuple[Tuple[object, ...], Dict[str, Any]]] = None
 
@@ -509,7 +512,7 @@ class PreviewReq(BaseModel):
     erode_dilate: float = 0.0
     edge_preserve: float = 0.0
     edge_blur_match: float = 0.0
-    ambient_color_strength: float = 0.25
+    ambient_color_strength: float = 1.0
     directional_light_strength: float = 0.25
     black_point_match: float = 0.20
     light_wrap_radius: int = 4
@@ -673,6 +676,94 @@ def _get_bg_frame_bgr(
     while len(sess.bg_cache) > 8:
         sess.bg_cache.popitem(last=False)
     return bg_transformed, key
+
+
+# Scene white references are sampled sparsely and blended with Gaussian weights over ~1.5 s,
+# so the illuminant adaptation follows real lighting changes without frame-to-frame color flicker.
+_SCENE_WHITE_STRIDE = 6
+_SCENE_WHITE_HALF_WINDOW = 45
+
+
+def _bg_index_for_src_frame(sess: SessionState, f_idx: int) -> int:
+    if len(sess.bg_frames) <= 1:
+        return 0
+    mapped = int(round(f_idx * (float(sess.bg_fps or sess.fps or 30.0) / max(float(sess.fps or 30.0), 1.0))))
+    return mapped % len(sess.bg_frames)
+
+
+def _scene_white_sample(
+    sess: SessionState,
+    kind: str,
+    k: int,
+    bg_scale: float,
+    bg_offset_x: float,
+    bg_offset_y: float,
+) -> Optional[np.ndarray]:
+    if kind == "src":
+        path = sess.src_frames[k]
+        key: Tuple[object, ...] = ("src", str(path), sess.track_revision)
+    else:
+        path = sess.bg_frames[_bg_index_for_src_frame(sess, k)]
+        key = ("bg", str(path), round(float(bg_scale), 3), round(float(bg_offset_x), 3), round(float(bg_offset_y), 3))
+    if key in sess.scene_white_cache:
+        return sess.scene_white_cache[key]
+    white: Optional[np.ndarray] = None
+    img = cv2.imread(str(path), cv2.IMREAD_REDUCED_COLOR_4)
+    if img is not None:
+        if kind == "src":
+            mask = _load_session_frame_mask(sess, k)
+            if mask is not None:
+                mask = cv2.resize((mask > 0).astype(np.uint8), (img.shape[1], img.shape[0]), interpolation=cv2.INTER_NEAREST)
+            white = estimate_scene_white_linear(img, mask)
+        else:
+            tw = max(16, int(sess.width or img.shape[1]) // 4)
+            th = max(16, int(sess.height or img.shape[0]) // 4)
+            img = transform_background_frame(img, tw, th, scale=bg_scale, offset_x=bg_offset_x, offset_y=bg_offset_y)
+            white = estimate_scene_white_linear(img)
+    sess.scene_white_cache[key] = white
+    return white
+
+
+def _smoothed_scene_whites(
+    sess: SessionState,
+    f_idx: int,
+    bg_scale: float = 1.0,
+    bg_offset_x: float = 0.0,
+    bg_offset_y: float = 0.0,
+) -> Tuple[Optional[Tuple[float, float, float]], Optional[Tuple[float, float, float]]]:
+    """Temporally smoothed (source scene white, new background white) in linear RGB, or None."""
+    n = len(sess.src_frames)
+    if n == 0:
+        return None, None
+    lo = max(0, f_idx - _SCENE_WHITE_HALF_WINDOW)
+    hi = min(n - 1, f_idx + _SCENE_WHITE_HALF_WINDOW)
+    ks = sorted(set(range((lo // _SCENE_WHITE_STRIDE) * _SCENE_WHITE_STRIDE, hi + 1, _SCENE_WHITE_STRIDE)) | {f_idx})
+    ks = [k for k in ks if lo <= k <= hi]
+    sigma = _SCENE_WHITE_HALF_WINDOW / 2.0
+
+    def _blend(kind: str) -> Optional[Tuple[float, float, float]]:
+        if kind == "bg" and len(sess.bg_frames) == 1:
+            w = _scene_white_sample(sess, kind, 0, bg_scale, bg_offset_x, bg_offset_y)
+            return None if w is None else tuple(float(x) for x in w)
+        acc = np.zeros(3, dtype=np.float64)
+        wsum = 0.0
+        for k in ks:
+            w = _scene_white_sample(sess, kind, k, bg_scale, bg_offset_x, bg_offset_y)
+            if w is None:
+                continue
+            wt = float(np.exp(-0.5 * ((k - f_idx) / sigma) ** 2))
+            acc += wt * np.log(np.maximum(w, 1e-4))
+            wsum += wt
+        if wsum <= 1e-6:
+            return None
+        out = np.exp(acc / wsum)
+        out = out / float(np.mean(out))
+        return tuple(float(x) for x in out)
+
+    src_w = _blend("src")
+    # Without a new background the backdrop is the blurred source itself: same illuminant.
+    bg_w = _blend("bg") if sess.bg_frames else src_w
+    return src_w, bg_w
 
 
 def _ensure_preview_frame_matte(
@@ -940,10 +1031,15 @@ def _compute_preview_bundle(sess: SessionState, req: PreviewReq) -> Tuple[np.nda
         bg_offset_y=float(req.bg_offset_y),
     )
     fg_clean, alpha, m_key, auto_tracked = _get_matte_and_fg(sess, f_idx, src_bgr, req)
+    scene_src_w, scene_bg_w = _smoothed_scene_whites(
+        sess, f_idx, float(req.bg_scale), float(req.bg_offset_x), float(req.bg_offset_y)
+    )
 
     comp_key = (
         m_key,
         bg_sig,
+        tuple(round(x, 4) for x in scene_src_w) if scene_src_w else None,
+        tuple(round(x, 4) for x in scene_bg_w) if scene_bg_w else None,
         round(float(req.ambient_color_strength), 3),
         round(float(req.directional_light_strength), 3),
         round(float(req.black_point_match), 3),
@@ -999,6 +1095,9 @@ def _compute_preview_bundle(sess: SessionState, req: PreviewReq) -> Tuple[np.nda
         contour_relight_strength=float(req.contour_relight),
         contour_relight_radius=int(req.contour_relight_radius),
         sharpness_match_strength=float(req.sharpness_match),
+        scene_src_white_rgb=scene_src_w,
+        scene_bg_white_rgb=scene_bg_w,
+        scene_whites_fixed=True,
     )
     scr_mask = (
         detect_emissive_screen_mask(fg_clean, (alpha > 0.15).astype(np.uint8))
@@ -1238,6 +1337,12 @@ def _run_render_job(sess: SessionState, job_id: str, req: RenderReq) -> None:
                     scene_is_green = True
                     break
 
+        # Temporally smoothed scene illuminants (source scene white & new background white) per frame
+        scene_whites_by_frame = [
+            _smoothed_scene_whites(sess, t, float(req.bg_scale), float(req.bg_offset_x), float(req.bg_offset_y))
+            for t in range(n_src)
+        ]
+
         # Cache static single-image BG once so zero redundant disk reads/warps happen across frames
         static_bg_transformed: Optional[np.ndarray] = None
         if len(bg_frames) == 1:
@@ -1299,12 +1404,18 @@ def _run_render_job(sess: SessionState, job_id: str, req: RenderReq) -> None:
                 elif v2v_transforms is not None and t < len(v2v_transforms):
                     bg_bgr, _ = warp_ai_frame(bg_bgr, v2v_transforms[t].to_matrix(), (w, h))
 
+            scene_src_w, scene_bg_w = scene_whites_by_frame[t] if t < len(scene_whites_by_frame) else (None, None)
             return composite_with_relighting(
                 fg_clean_bgr=fg_clean,
                 alpha=alpha_t,
                 new_bg_bgr=bg_bgr,
                 src_full_bgr=src_bgr,
-                cfg=rcfg,
+                cfg=dataclass_replace(
+                    rcfg,
+                    scene_src_white_rgb=scene_src_w,
+                    scene_bg_white_rgb=scene_bg_w,
+                    scene_whites_fixed=True,
+                ),
                 frame_idx=t,
             )
 
