@@ -1851,6 +1851,12 @@
 
     bindTrackControls();
     restoreSavedSession();
+
+    // Tab closed or navigated away: let the server free AI models & VRAM after a short grace
+    // period (a reload or another open tab cancels it by simply sending requests again).
+    window.addEventListener('pagehide', () => {
+      try { navigator.sendBeacon(`${API_BASE}/release-memory`); } catch (_) {}
+    });
   }
 
   bindAll();

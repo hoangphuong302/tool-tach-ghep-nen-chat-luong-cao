@@ -125,9 +125,13 @@ def test_frontend_preserves_session_on_f5_and_manual_delete_only() -> None:
     app_js = (ROOT / "web" / "app.js").read_text(encoding="utf-8")
     index_html = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
 
-    # Must NEVER auto-delete session on F5 / pagehide
-    assert "sendBeacon" not in app_js
-    assert "pagehide" not in app_js
+    # Must NEVER auto-delete session on F5 / pagehide: the only beacon allowed frees server
+    # memory (models/VRAM) and never touches session files.
+    import re
+
+    beacons = re.findall(r"sendBeacon\(([^)]*)\)", app_js)
+    assert all("release-memory" in b for b in beacons), beacons
+    assert "/cleanup" not in "".join(beacons)
     # Must persist & restore session across F5 via localStorage + /state endpoint
     assert "localStorage" in app_js
     assert "/state" in app_js

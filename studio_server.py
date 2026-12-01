@@ -447,6 +447,131 @@ def _ttl_reaper_loop() -> None:
 
 _reaper_started = False
 
+# ---------------------------------------------------------------------------
+# Idle memory release: preview loads BiRefNet / ViTMatte / MatAnyone 2 / SAM 2 into RAM + VRAM
+# and keeps full-HD frame caches per session. Nothing server-side notices a closed browser tab,
+# so once no API request has arrived for a while and no render/track job runs, drop all of it.
+# Models reload on the next preview (a few seconds); session files on disk are untouched.
+# ---------------------------------------------------------------------------
+IDLE_RELEASE_SECONDS = max(30, int(os.environ.get("MATTING_IDLE_RELEASE_SECONDS", "300")))
+IDLE_RELEASE_AFTER_TAB_CLOSE_SECONDS = 60
+_ACTIVITY = {"last": time.time(), "tab_closed_at": 0.0, "released": True}
+_ACTIVITY_LOCK = threading.Lock()
+_idle_watch_started = False
+
+
+def _note_api_activity() -> None:
+    with _ACTIVITY_LOCK:
+        _ACTIVITY["last"] = time.time()
+        _ACTIVITY["tab_closed_at"] = 0.0
+        _ACTIVITY["released"] = False
+
+
+def _any_job_running() -> bool:
+    with STORE._lock:
+        sessions = list(STORE._sessions.values())
+    for sess in sessions:
+        if any(j.get("status") == "running" for j in list(sess.jobs.values())):
+            return True
+        if any(j.get("status") == "running" for j in list(sess.track_jobs.values())):
+            return True
+    return False
+
+
+def release_idle_memory() -> bool:
+    """Free neural models, VRAM and in-memory frame caches. Returns False while a job runs."""
+    if _any_job_running():
+        return False
+    with STORE._lock:
+        sessions = list(STORE._sessions.values())
+    for sess in sessions:
+        with sess.lock:
+            sess.matte_cache.clear()
+            sess.bg_cache.clear()
+            sess.comp_cache.clear()
+            sess.preview_auto_cache.clear()
+    try:
+        release_neural_models()
+        release_sam2_cache()
+        from src import alpha_matting as _am
+
+        _am._VITMATTE_CACHE.clear()
+    except Exception:
+        traceback.print_exc()
+    clear_vram()
+    _trim_process_working_set()
+    with _ACTIVITY_LOCK:
+        _ACTIVITY["released"] = True
+    return True
+
+
+def _kernel32():
+    """kernel32 with 64-bit-safe HANDLE types (an untyped ctypes call truncates the handle)."""
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.GetCurrentProcess.restype = wintypes.HANDLE
+    k32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k32.SetPriorityClass.restype = wintypes.BOOL
+    k32.SetProcessWorkingSetSize.argtypes = [wintypes.HANDLE, ctypes.c_size_t, ctypes.c_size_t]
+    k32.SetProcessWorkingSetSize.restype = wintypes.BOOL
+    return k32
+
+
+def _trim_process_working_set() -> None:
+    """Hand freed heap pages back to Windows right away instead of when memory gets tight."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        k32 = _kernel32()
+        k32.SetProcessWorkingSetSize(k32.GetCurrentProcess(), ctypes.c_size_t(-1), ctypes.c_size_t(-1))
+    except Exception:
+        pass
+
+
+def _idle_watch_loop() -> None:
+    while True:
+        time.sleep(30)
+        try:
+            with _ACTIVITY_LOCK:
+                idle = time.time() - float(_ACTIVITY["last"])
+                closed_at = float(_ACTIVITY["tab_closed_at"])
+                released = bool(_ACTIVITY["released"])
+            if released:
+                continue
+            due = idle >= IDLE_RELEASE_SECONDS or (
+                closed_at > 0.0 and time.time() - closed_at >= IDLE_RELEASE_AFTER_TAB_CLOSE_SECONDS
+                and idle >= IDLE_RELEASE_AFTER_TAB_CLOSE_SECONDS
+            )
+            if due:
+                release_idle_memory()
+        except Exception:
+            traceback.print_exc()
+
+
+def _ensure_idle_watch() -> None:
+    global _idle_watch_started
+    if not _idle_watch_started:
+        _idle_watch_started = True
+        threading.Thread(target=_idle_watch_loop, daemon=True).start()
+
+
+def _lower_process_priority() -> None:
+    """Run below normal priority so a heavy render never makes the desktop stutter."""
+    if os.name != "nt" or os.environ.get("MATTING_PROCESS_PRIORITY", "below_normal").lower() == "normal":
+        return
+    try:
+        import ctypes
+
+        BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+        k32 = _kernel32()
+        k32.SetPriorityClass(k32.GetCurrentProcess(), ctypes.c_uint32(BELOW_NORMAL_PRIORITY_CLASS))
+    except Exception:
+        pass
+
 
 def _ensure_reaper() -> None:
     global _reaper_started
@@ -1527,6 +1652,11 @@ def _run_render_job(sess: SessionState, job_id: str, req: RenderReq) -> None:
         traceback.print_exc()
         job.update(status="error", message=f"Lỗi render: {exc}")
         STORE.save_meta(sess)
+        try:
+            release_neural_models()
+            clear_vram()
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -2351,6 +2481,16 @@ def download_result(
     )
 
 
+@router.post("/api/release-memory")
+def release_memory_soon(now: int = 0):
+    """Browser tab closed (sendBeacon): free models after a short grace period unless work resumes."""
+    if int(now) == 1:
+        return {"released": release_idle_memory()}
+    with _ACTIVITY_LOCK:
+        _ACTIVITY["tab_closed_at"] = time.time()
+    return {"scheduled_in_s": IDLE_RELEASE_AFTER_TAB_CLOSE_SECONDS}
+
+
 @router.post("/api/session/{sid}/cleanup")
 @router.delete("/api/session/{sid}")
 def cleanup_session(sid: str):
@@ -2368,6 +2508,15 @@ def create_app() -> FastAPI:
     app.include_router(router, prefix="")
     app.include_router(router, prefix="/matting")
     app.add_api_route("/matting", _redirect_matting_slash, methods=["GET"], include_in_schema=False)
+
+    @app.middleware("http")
+    async def _track_api_activity(request: Request, call_next):
+        path = request.url.path
+        if "/api/" in path and not path.endswith("/release-memory"):
+            _note_api_activity()
+        return await call_next(request)
+
+    _ensure_idle_watch()
     return app
 
 
@@ -2379,4 +2528,5 @@ if __name__ == "__main__":
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=7883)
     args, _ = parser.parse_known_args()
+    _lower_process_priority()
     uvicorn.run(app, host=args.host, port=args.port, log_level="info")
