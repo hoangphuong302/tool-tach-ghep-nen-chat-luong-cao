@@ -28,6 +28,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from pydantic import BaseModel, Field
 
 import app as legacy_app
+import src.relight_harmonizer as _relight_mod
 from src.alpha_matting import (
     auto_chroma_key_mask,
     auto_seed_roto_strokes,
@@ -1500,6 +1501,14 @@ def _matte_with_vram_fallback(run_fn, requested_size: int, on_step_down):
 def _run_render_job(sess: SessionState, job_id: str, req: RenderReq) -> None:
     with _heavy_job():
         job = sess.jobs[job_id]
+        # Keep the exact settings of every export so a defect in a delivered video can be reproduced.
+        try:
+            params = req.model_dump() if hasattr(req, "model_dump") else req.dict()
+            job["params"] = params
+            (sess.work_dir / f"render_params_{job_id}.json").write_text(
+                json.dumps(params, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
+        except Exception:
+            pass
         try:
             with sess.lock:
                 src_frames = list(sess.src_frames)
@@ -1717,6 +1726,7 @@ def _run_render_job(sess: SessionState, job_id: str, req: RenderReq) -> None:
             )
 
             job.update(progress=0.52, message="Đang bóc màu viền GPU, ghép ánh sáng 3D & nén NVENC H.264...")
+            fallback_mark = len(_relight_mod.CUDA_FALLBACK_LOG)
             audio_src = (
                 src_media
                 if (req.audio_choice == "source" and not sess.src_is_image)
@@ -1923,6 +1933,10 @@ def _run_render_job(sess: SessionState, job_id: str, req: RenderReq) -> None:
             out_mb = round(out_mp4.stat().st_size / (1024 * 1024), 2)
             used_size = job.get("matanyone_size_used", requested_size)
             size_note = f" MatAnyone 2 dùng {used_size}p." if used_size != requested_size else ""
+            cpu_frames = sorted({f for f, _ in _relight_mod.CUDA_FALLBACK_LOG[fallback_mark:] if f is not None})
+            job["cpu_fallback_frames"] = cpu_frames
+            if cpu_frames:
+                size_note += f" CẢNH BÁO: {len(cpu_frames)} frame phải ghép bằng CPU (màu có thể lệch): {cpu_frames[:12]}."
             job.update(
                 status="done",
                 progress=1.0,

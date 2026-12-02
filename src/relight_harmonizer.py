@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import threading
+import time
+import traceback
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
 
@@ -1744,6 +1747,12 @@ def _match_black_white_floor(
 
 _GRAIN_TILE_CUDA: Optional[object] = None
 _GRAIN_TILE_CHROMA_CUDA: Optional[object] = None
+_GRAIN_TILE_LOCK = threading.Lock()
+
+# Frames whose fused CUDA composite failed and fell back to the (different-looking) CPU path.
+# The render reads this to report it; it must never happen silently inside a video.
+CUDA_FALLBACK_LOG: list = []
+_CUDA_FALLBACK_LOCK = threading.Lock()
 
 
 def _cuda_gaussian_blur(t_nchw, sigma: float):
@@ -2079,14 +2088,21 @@ def _composite_with_relighting_cuda(
         # Stage 5: Bidirectional Camera Sensor Grain on GPU (cached CUDA tiles -> ~0.6ms!)
         eff_g = float(np.clip(max(grain_s, uni_s * 0.55), 0.0, 1.0))
         if eff_g > 1e-4 and profile is not None:
-            tile_l_np, tile_c_np = _ensure_grain_tiles(h, w)
-            if (
-                _GRAIN_TILE_CUDA is None
-                or _GRAIN_TILE_CUDA.shape[0] < (h + 256)
-                or _GRAIN_TILE_CUDA.shape[1] < (w + 256)
-            ):
-                _GRAIN_TILE_CUDA = torch.from_numpy(tile_l_np).to("cuda")
-                _GRAIN_TILE_CHROMA_CUDA = torch.from_numpy(tile_c_np).permute(2, 0, 1).contiguous().to("cuda")
+            # Render threads share these tiles: build both under a lock and publish them together,
+            # otherwise a thread can see the luma tile already set while the chroma tile is still
+            # None, crash, and silently drop that frame to the darker CPU path (visible flicker).
+            with _GRAIN_TILE_LOCK:
+                tile_luma, tile_chroma = _GRAIN_TILE_CUDA, _GRAIN_TILE_CHROMA_CUDA
+                if (
+                    tile_luma is None
+                    or tile_chroma is None
+                    or tile_luma.shape[0] < (h + 256)
+                    or tile_luma.shape[1] < (w + 256)
+                ):
+                    tile_l_np, tile_c_np = _ensure_grain_tiles(h, w)
+                    tile_luma = torch.from_numpy(tile_l_np).to("cuda")
+                    tile_chroma = torch.from_numpy(tile_c_np).permute(2, 0, 1).contiguous().to("cuda")
+                    _GRAIN_TILE_CUDA, _GRAIN_TILE_CHROMA_CUDA = tile_luma, tile_chroma
             sy = (int(frame_idx) * 73) % 256 if frame_idx is not None else 0
             sx = (int(frame_idx) * 137) % 256 if frame_idx is not None else 0
 
@@ -2108,8 +2124,8 @@ def _composite_with_relighting_cuda(
                 add_bg_l = add_bg_c = 0.0
 
             if add_fg_l > 5e-4 or add_fg_c > 5e-4:
-                ln_t = _GRAIN_TILE_CUDA[sy : sy + h, sx : sx + w].unsqueeze(0).unsqueeze(0)
-                cn_t = _GRAIN_TILE_CHROMA_CUDA[:, sy : sy + h, sx : sx + w].unsqueeze(0)
+                ln_t = tile_luma[sy : sy + h, sx : sx + w].unsqueeze(0).unsqueeze(0)
+                cn_t = tile_chroma[:, sy : sy + h, sx : sx + w].unsqueeze(0)
                 y_fg = 0.114 * fg_t[:, 0:1] + 0.587 * fg_t[:, 1:2] + 0.299 * fg_t[:, 2:3]
                 shot_w = 1.14 - 0.34 * y_fg
                 if scr_t_mask is not None:
@@ -2188,18 +2204,29 @@ def composite_with_relighting(
 
     # Fused CUDA fast path for HD frames (~35-55ms at 1080p vs ~1,185ms CPU!)
     if _has_cuda() and (h * w) >= 200_000 and not cfg.pass3_aa_and_restore:
-        try:
-            return _composite_with_relighting_cuda(
-                fg_clean_bgr=fg_clean_bgr,
-                alpha=alpha,
-                bg_bgr=bg_bgr,
-                screen_mask=screen_mask,
-                cfg=cfg,
-                frame_idx=frame_idx,
-                src_full_bgr=src_full_bgr,
-            )
-        except Exception:
-            pass
+        cuda_kwargs = dict(
+            fg_clean_bgr=fg_clean_bgr, alpha=alpha, bg_bgr=bg_bgr, screen_mask=screen_mask,
+            cfg=cfg, frame_idx=frame_idx, src_full_bgr=src_full_bgr,
+        )
+        last_exc: Optional[BaseException] = None
+        for attempt in range(3):
+            try:
+                return _composite_with_relighting_cuda(**cuda_kwargs)
+            except Exception as exc:  # retry on GPU first: the CPU path looks different
+                last_exc = exc
+                try:
+                    import torch
+
+                    if "out of memory" in str(exc).lower() or isinstance(exc, torch.cuda.OutOfMemoryError):
+                        torch.cuda.empty_cache()
+                        time.sleep(0.2 * (attempt + 1))
+                        continue
+                except Exception:
+                    pass
+                break
+        with _CUDA_FALLBACK_LOCK:
+            CUDA_FALLBACK_LOG.append((frame_idx, f"{type(last_exc).__name__}: {str(last_exc)[:160]}"))
+        traceback.print_exception(type(last_exc), last_exc, last_exc.__traceback__)
 
     fg_mask_u8 = (alpha > 0.15).astype(np.uint8)
 
