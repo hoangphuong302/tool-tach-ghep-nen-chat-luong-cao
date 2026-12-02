@@ -1540,7 +1540,17 @@ def _run_render_job(sess: SessionState, job_id: str, req: RenderReq) -> None:
                 elif "Flow V2V" in req.tracking_mode and len(bg_frames) >= n_src:
                     job.update(progress=0.46, message="Đang đồng bộ không gian Flow V2V...")
                     v2v_transforms = smooth_transforms(
-                        [estimate_pair_similarity(_load_bgr(src_frames[t]), _load_bgr(bg_frames[t % len(bg_frames)]), load_mask(alpha_or_mask_paths[t])) for t in range(n_src)]
+                        [
+                            # The subject mask marks the region to ignore on both frames (same mask
+                            # for source and V2V background, as in the original app.py pipeline).
+                            estimate_pair_similarity(
+                                _load_bgr(src_frames[t]),
+                                _load_bgr(bg_frames[t % len(bg_frames)]),
+                                (m_t := load_mask(alpha_or_mask_paths[t])),
+                                m_t,
+                            )
+                            for t in range(n_src)
+                        ]
                     )
 
             # Sequential temporal alpha stabilization

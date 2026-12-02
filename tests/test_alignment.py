@@ -146,3 +146,15 @@ if __name__ == "__main__":
                test_dtw_band_follows_real_time, test_ecc_recovers_known_motion, test_blur_sigma_estimation):
         fn()
         print("PASS", fn.__name__)
+
+
+def test_render_v2v_call_passes_both_masks() -> None:
+    """Regression: the render's Flow V2V branch called estimate_pair_similarity without mask_ai."""
+    import ast
+    from pathlib import Path
+
+    tree = ast.parse(Path(__file__).resolve().parents[1].joinpath("studio_server.py").read_text(encoding="utf-8"))
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "estimate_pair_similarity"]
+    assert calls, "render must still use estimate_pair_similarity"
+    for call in calls:
+        assert len(call.args) + len(call.keywords) >= 4, "src, ai, mask_src and mask_ai are required"
