@@ -590,6 +590,20 @@ def _set_process_priority(level: str) -> None:
         k32.SetPriorityClass(k32.GetCurrentProcess(), ctypes.c_uint32(priority_class))
     except Exception:
         pass
+    # GPU scheduling priority (WDDM): HIGH while working so the card serves this tool first,
+    # NORMAL when idle. Works without admin (REALTIME would need it, and we never use it).
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        gdi = ctypes.WinDLL("gdi32")
+        fn = gdi.D3DKMTSetProcessSchedulingPriorityClass
+        fn.argtypes = [wt.HANDLE, ctypes.c_int]
+        fn.restype = ctypes.c_long
+        k32 = _kernel32()
+        fn(k32.GetCurrentProcess(), {"normal": 4, "below_normal": 2}[level])
+    except Exception:
+        pass
 
 
 @contextmanager
@@ -626,6 +640,51 @@ def _heavy_job():
                 _set_process_priority("below_normal")
             except Exception:
                 pass
+
+
+def _is_cuda_oom(exc: BaseException) -> bool:
+    return isinstance(exc, torch.cuda.OutOfMemoryError) or "out of memory" in str(exc).lower()
+
+
+def _interactive_gpu_call(fn):
+    """Run an interactive GPU request (preview, auto-cut) inside the dedicated-VRAM cap.
+
+    Without the cap, a preview made while other apps (CapCut, Blender, games) hold VRAM lets
+    Windows spill this process into shared system RAM, which makes every later preview slow.
+    On OOM under the cap: drop cached models/SAM2 and retry once. Afterwards hand cached
+    blocks back to the card unless a render/track job still needs them."""
+    try:
+        _set_process_priority("normal")
+    except Exception:
+        pass
+    try:
+        cap_cuda_memory_to_dedicated()
+    except Exception:
+        pass
+    try:
+        try:
+            return fn()
+        except (torch.cuda.OutOfMemoryError, RuntimeError) as exc:
+            if not _is_cuda_oom(exc):
+                raise
+            for release in (release_neural_models, release_sam2_cache, clear_vram):
+                try:
+                    release()
+                except Exception:
+                    pass
+            try:
+                cap_cuda_memory_to_dedicated()
+            except Exception:
+                pass
+            return fn()
+    finally:
+        try:
+            if not _any_job_running():
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                _set_process_priority("below_normal")
+        except Exception:
+            pass
 
 
 def _ensure_reaper() -> None:
@@ -2262,7 +2321,9 @@ def preview_composite(sid: str, req: PreviewReq):
     t0 = time.perf_counter()
     sess = STORE.get(sid)
     with sess.lock, MATTE_MODEL_LOCK:
-        src_rgb, comp_rgb, fg_rgb, alpha, scr_mask, auto_tracked = _compute_preview_bundle(sess, req)
+        src_rgb, comp_rgb, fg_rgb, alpha, scr_mask, auto_tracked = _interactive_gpu_call(
+            lambda: _compute_preview_bundle(sess, req)
+        )
 
     diag_label = DIAG_MAP.get(req.diag_mode, legacy_app.PREVIEW_DIAG_SPLIT)
     left_rgb, right_rgb = legacy_app._render_preview_view(
