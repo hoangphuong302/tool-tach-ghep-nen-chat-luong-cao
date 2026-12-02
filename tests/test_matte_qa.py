@@ -739,3 +739,40 @@ def test_audit_never_erases_tracked_wrist_that_birefnet_ignores_but_still_trims_
         for t, k in kfs.items():
             assert float(np.mean(k[172:198, 68:92] > 0)) > 0.98, f"healed keyframe {t} drops the wrist"
     assert float(np.mean(cv2.imread(str(matte_paths[10]), cv2.IMREAD_GRAYSCALE)[182:206, 112:146] < 40)) > 0.9
+
+
+
+def test_green_stroke_on_wrist_never_leaves_speckle_holes(monkeypatch) -> None:
+    """Regression (02/12/2026): SAM2 returns a speckled mask where it is unsure (a wrist). Hole filling ran on
+    the added part alone, where the speckle is still open to the outside; after merging with the existing
+    mask the speckle became enclosed holes that nothing filled, so preview and render showed a dotted wrist."""
+    from src import segmentation
+
+    h, w = 240, 180
+    bgr = np.full((h, w, 3), (240, 240, 240), np.uint8)
+    hand = np.zeros((h, w), np.uint8)
+    hand[20:120, 40:140] = 1                      # device + fingers (already selected)
+    hand[120:230, 60:120] = 1                     # wrist (to be added by the green stroke)
+    bgr[hand > 0] = (150, 170, 215)
+    prev = hand.copy()
+    prev[120:, :] = 0
+    sam = np.zeros((h, w), bool)
+    sam[120:230, 60:120] = True                   # SAM returns the wrist part only
+    for x0 in range(66, 112, 9):                  # diagonal speckle chains reaching the seam with the old mask
+        for k in range(0, 60, 2):
+            sam[120 + k, x0 + k // 3] = False
+
+    class _Pred:
+        def set_image(self, img):
+            pass
+
+        def predict(self, point_coords=None, point_labels=None, box=None, multimask_output=True):
+            return np.stack([sam, sam, sam]), np.array([0.9, 0.8, 0.7], np.float32), None
+
+    monkeypatch.setattr(segmentation, "_get_cached_sam2_predictor", lambda *a, **k: (None, _Pred(), "cpu", True, ("sig",)))
+    stroke = np.zeros((h, w), np.uint8)
+    cv2.line(stroke, (90, 130), (90, 220), 1, 8)
+    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    out, _ = segmentation.smart_roto_brush_refine(rgb, prev, prev.astype(np.float32), stroke, np.zeros_like(stroke),
+                                                  smart_mode=False, prefer_best_checkpoint=True)
+    assert out[120:225, 64:116].min() == 1, "wrist still has speckle holes"

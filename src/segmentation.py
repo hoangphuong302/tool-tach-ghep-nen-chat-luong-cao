@@ -92,6 +92,9 @@ def _init_sam2_video_state_bounded(predictor, frame_files: List[Path], scratch_d
     return state
 
 
+_PINHOLE_SAME_AS_RIM_LAB = 10.0
+
+
 def _fill_mask_holes(
     mask: np.ndarray,
     max_hole_ratio: float = 0.0012,
@@ -167,7 +170,11 @@ def _fill_mask_holes(
                 d_fg = float(np.linalg.norm((fg_med - hole_med) * w_lab))
             else:
                 d_fg = 1e9
-            if d_bg < d_fg * 0.95 or d_bg < 22.0:
+            # A pinhole that matches the subject right around it is matting/SAM speckle (e.g. a wrist
+            # where the model is unsure), whatever the frame's global background looks like: a far
+            # skin-toned wall or another person's hand must not keep it open. Real gaps show a
+            # different colour from their own rim and still go through the background test.
+            if d_fg > _PINHOLE_SAME_AS_RIM_LAB and (d_bg < d_fg * 0.95 or d_bg < 22.0):
                 continue
         m[roi][comp] = 1
     return m
@@ -931,6 +938,12 @@ def smart_roto_brush_refine(
             if not use_cache:
                 del predictor
                 clear_vram()
+
+    # Close speckle pinholes in the result too, so a keyframe that already has them heals on the next stroke.
+    if has_fg or valid_box is not None:
+        new_mask = _fill_mask_holes(new_mask, bgr=cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR))
+        if has_bg:
+            new_mask[bg_u8 > 0] = 0
 
     # Localized soft-alpha recomputation & seamless splice (preserves untouched BiRefNet soft edges 100%)
     diff_bin = (new_mask != old_bin) | (fg_u8 > 0) | (bg_u8 > 0)
