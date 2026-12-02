@@ -77,6 +77,7 @@ from src.segmentation import (
     preview_single_frame_mask,
     refine_mask_with_sam2_negative,
     release_sam2_cache,
+    _fill_mask_holes,
     smart_roto_brush_refine,
     temporal_smooth_mask,
 )
@@ -826,7 +827,55 @@ def _mark_track_stale(sess: SessionState, f_idx: int) -> None:
     sess.preview_auto_cache.clear()
 
 
-def _save_confirmed_mask(sess: SessionState, f_idx: int, mask: np.ndarray, push_undo: bool = True, source: str = "manual") -> Path:
+def _heal_mask_pinholes(mask: np.ndarray, bgr: Optional[np.ndarray]) -> Tuple[np.ndarray, int]:
+    """Close speckle pinholes inside a subject mask (same rule as the roto brush: tiny enclosed holes
+    whose colour matches the subject, never real gaps that show the background). Returns (mask, px filled)."""
+    m = (np.asarray(mask) > 0).astype(np.uint8)
+    if bgr is not None and bgr.shape[:2] != m.shape:
+        bgr = cv2.resize(bgr, (m.shape[1], m.shape[0]), interpolation=cv2.INTER_AREA)
+    healed = _fill_mask_holes(m, bgr=bgr)
+    return healed, int(np.count_nonzero(healed != m))
+
+
+def _heal_tracked_pinholes(src_frames: List[Path], mask_paths: List[Path], frames: Optional[List[int]] = None) -> Dict[int, int]:
+    """Check every tracked mask for interior pinholes and fix them on disk. Returns {frame: px filled}."""
+    idxs = list(range(len(mask_paths))) if frames is None else [i for i in frames if 0 <= i < len(mask_paths)]
+
+    def _one(i: int) -> Tuple[int, int]:
+        p = Path(mask_paths[i])
+        m = load_mask(p) if p.is_file() else None
+        if m is None or not np.any(m):
+            return i, 0
+        healed, px = _heal_mask_pinholes(m, _load_bgr(src_frames[i]) if i < len(src_frames) else None)
+        if px:
+            save_mask(healed, p)
+        return i, px
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return {i: px for i, px in pool.map(_one, idxs) if px}
+
+
+def _heal_keyframe_pinholes(sess: SessionState) -> Dict[int, int]:
+    """Fix pinholes in stored keyframes in place (no stale marking: the content the user chose is unchanged)."""
+    fixed: Dict[int, int] = {}
+    for f_idx, p in sorted(sess.confirmed_masks.items()):
+        if not p.is_file() or not 0 <= f_idx < len(sess.src_frames):
+            continue
+        healed, px = _heal_mask_pinholes(load_mask(p), _load_bgr(sess.src_frames[f_idx]))
+        if px:
+            save_mask(healed, p)
+            alpha = sess.birefnet_alpha_by_frame.get(f_idx)
+            if alpha is not None and alpha.shape == healed.shape:
+                sess.birefnet_alpha_by_frame[f_idx] = np.maximum(alpha, healed.astype(np.float32))
+            fixed[f_idx] = px
+    if fixed:
+        sess.matte_cache.clear()
+        sess.comp_cache.clear()
+        sess.preview_auto_cache.clear()
+    return fixed
+
+
+def _save_confirmed_mask(sess: SessionState, f_idx: int, mask: np.ndarray, push_undo: bool = True, source: str = "manual", heal_pinholes: bool = True) -> Path:
     if source == "auto" and f_idx in sess.confirmed_masks and sess.keyframe_source.get(f_idx, "manual") == "manual":
         return sess.confirmed_masks[f_idx]
     _mark_track_stale(sess, f_idx)
@@ -840,6 +889,11 @@ def _save_confirmed_mask(sess: SessionState, f_idx: int, mask: np.ndarray, push_
             stack.append((prev.copy(), prev_alpha.copy() if prev_alpha is not None else None))
             if len(stack) > 12:
                 stack.pop(0)
+    if heal_pinholes and 0 <= f_idx < len(sess.src_frames):
+        mask, filled = _heal_mask_pinholes(mask, _load_bgr(sess.src_frames[f_idx]))
+        alpha = sess.birefnet_alpha_by_frame.get(f_idx)
+        if filled and alpha is not None and alpha.shape == mask.shape:
+            sess.birefnet_alpha_by_frame[f_idx] = np.maximum(alpha, mask.astype(np.float32))
     out_p = conf_dir / f"conf_{f_idx:05d}.png"
     save_mask(mask, out_p)
     sess.confirmed_masks[f_idx] = out_p
@@ -1498,6 +1552,18 @@ def _run_render_job(sess: SessionState, job_id: str, req: RenderReq) -> None:
                     sess.track_stale_frames.clear()
                     STORE.save_meta(sess)
                     tracked_paths = list(sess.tracked_masks)
+
+            # Self-check before matting: no keyframe or tracked mask may carry speckle pinholes into the video.
+            if n_src > 1 and len(tracked_paths) == n_src:
+                job.update(progress=0.27, message="Đang tự kiểm lỗ thủng trong keyframe và mask...")
+                with sess.lock:
+                    kf_fixed = _heal_keyframe_pinholes(sess)
+                    for idx in kf_fixed:
+                        if idx in confirmed and idx in sess.confirmed_masks:
+                            confirmed[idx] = load_mask(sess.confirmed_masks[idx])
+                trk_fixed = _heal_tracked_pinholes(src_frames, tracked_paths)
+                job["pinhole_report"] = {"keyframes": sorted(kf_fixed), "tracked_frames": sorted(trk_fixed),
+                                         "px": int(sum(kf_fixed.values()) + sum(trk_fixed.values()))}
 
             requested_size = int(req.matanyone_max_size)
 
@@ -2243,7 +2309,7 @@ def undo_mask(sid: str, req: FrameActionReq):
             sess.birefnet_alpha_by_frame[f_idx] = prev_alpha
         else:
             sess.birefnet_alpha_by_frame.pop(f_idx, None)
-        _save_confirmed_mask(sess, f_idx, prev_mask, push_undo=False, source=sess.keyframe_source.get(f_idx, "manual"))
+        _save_confirmed_mask(sess, f_idx, prev_mask, push_undo=False, source=sess.keyframe_source.get(f_idx, "manual"), heal_pinholes=False)
         return {"ok": True, "confirmed_frames": sorted(sess.confirmed_masks.keys()), "keyframes": _keyframes(sess), "disk_mb": _dir_size_mb(sess.work_dir)}
 
 
@@ -2433,6 +2499,7 @@ def _run_track_job(sess: SessionState, jid: str, req: TrackReq) -> None:
                     job.update(message="Đang chữa khe nền keyframe...")
                     frames = sorted(k for k, p in sess.confirmed_masks.items() if p.is_file())
                     _heal_confirmed_keyframes(sess, frames)
+                _heal_keyframe_pinholes(sess)
                 keyframes = {k: load_mask(p) for k, p in sess.confirmed_masks.items() if p.is_file()}
                 existing = {i: p for i, p in enumerate(sess.tracked_masks) if p.is_file()}
                 revision = sess.track_revision
@@ -2462,10 +2529,14 @@ def _run_track_job(sess: SessionState, jid: str, req: TrackReq) -> None:
                 sess.track_stale_frames.difference_update(range(lo, hi + 1))
                 sess.track_flags = {k: v for k, v in sess.track_flags.items() if not lo <= k <= hi}
                 sess.track_flags.update(result.flags)
+                job.update(message="Đang tự kiểm lỗ thủng trong mask...")
+                pinholes = _heal_tracked_pinholes(sess.src_frames, sess.tracked_masks, list(range(lo, hi + 1)))
                 sess.matte_cache.clear()
                 sess.comp_cache.clear()
                 sess.preview_auto_cache.clear()
-                job.update(status="done", progress=1.0, message="Đã hoàn tất theo dõi.",
+                done_msg = "Đã hoàn tất theo dõi." + (
+                    f" Tự vá lỗ thủng ở {len(pinholes)} frame ({sum(pinholes.values())} px)." if pinholes else " Không frame nào bị thủng.")
+                job.update(status="done", progress=1.0, message=done_msg, pinhole_frames=sorted(pinholes),
                            flags=[{"frame": k, "reason": v} for k, v in sorted(result.flags.items())],
                            auto_keyframes=sorted(result.auto_keyframes))
         except TrackingCancelled:

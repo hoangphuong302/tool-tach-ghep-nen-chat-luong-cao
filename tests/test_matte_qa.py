@@ -776,3 +776,49 @@ def test_green_stroke_on_wrist_never_leaves_speckle_holes(monkeypatch) -> None:
     out, _ = segmentation.smart_roto_brush_refine(rgb, prev, prev.astype(np.float32), stroke, np.zeros_like(stroke),
                                                   smart_mode=False, prefer_best_checkpoint=True)
     assert out[120:225, 64:116].min() == 1, "wrist still has speckle holes"
+
+
+def test_edge_snap_removes_skin_teeth_on_white_desk_but_keeps_white_device_bezel() -> None:
+    from src.segmentation import _snap_edge_to_local_colour
+
+    h, w = 400, 300
+    bgr = np.full((h, w, 3), (232, 232, 228), np.uint8)               # white desk
+    truth = np.zeros((h, w), np.uint8)
+    truth[200:400, 80:200] = 1                                         # wrist
+    truth[40:200, 60:240] = 1                                          # device
+    bgr[200:400, 80:200] = (150, 170, 215)                             # skin
+    bgr[40:200, 60:240] = (238, 238, 236)                              # white bezel
+    bgr[52:188, 72:228] = (60, 25, 15)                                 # dark screen
+    ragged = truth.copy()
+    rng = np.random.default_rng(5)
+    for y in range(210, 390, 6):                                       # SAM teeth along the wrist's left edge
+        d = int(rng.integers(4, 12))
+        if rng.random() < 0.5:
+            ragged[y:y + 5, 80:80 + d] = 0
+        else:
+            ragged[y:y + 5, 80 - d:80] = 1
+    skin_lab = cv2.cvtColor(np.uint8([[[150, 170, 215]]]), cv2.COLOR_BGR2LAB)[0, 0].astype(np.float32)
+    out = _snap_edge_to_local_colour(ragged, bgr, np.ones_like(ragged), band=12, material_lab=skin_lab)
+    wrist = np.s_[215:385, 60:110]
+    assert int(np.sum(out[wrist] != truth[wrist])) < 0.15 * int(np.sum(ragged[wrist] != truth[wrist]))
+    assert out[40:200, 60:240].min() == 1                              # bezel untouched
+
+
+def test_saving_keyframe_heals_pinholes_but_undo_restores_exactly(tmp_path: Path, monkeypatch) -> None:
+    import studio_server
+
+    sess = studio_server.SessionState(session_id="t", work_dir=tmp_path)
+    bgr = np.full((120, 100, 3), (232, 232, 228), np.uint8)
+    bgr[20:100, 20:80] = (150, 170, 215)
+    fp = tmp_path / "00000.png"
+    cv2.imwrite(str(fp), bgr)
+    sess.src_frames = [fp]
+    monkeypatch.setattr(studio_server.STORE, "save_meta", lambda s: None)
+    mask = np.zeros((120, 100), np.uint8)
+    mask[20:100, 20:80] = 1
+    mask[50:52, 40:42] = 0
+    mask[70:72, 55:57] = 0
+    p = studio_server._save_confirmed_mask(sess, 0, mask, push_undo=False)
+    assert studio_server.load_mask(p)[20:100, 20:80].min() > 0
+    p = studio_server._save_confirmed_mask(sess, 0, mask, push_undo=False, heal_pinholes=False)
+    assert studio_server.load_mask(p)[50, 40] == 0

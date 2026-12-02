@@ -92,6 +92,51 @@ def _init_sam2_video_state_bounded(predictor, frame_files: List[Path], scratch_d
     return state
 
 
+def _snap_edge_to_local_colour(mask: np.ndarray, bgr: np.ndarray, zone: np.ndarray, band: int,
+                               min_contrast: float = 14.0, margin: float = 4.0,
+                               material_lab: Optional[np.ndarray] = None, material_tol: float = 22.0) -> np.ndarray:
+    """Re-decide the pixels within `band` px of the mask edge (inside `zone` only) by colour: closer to the
+    nearby subject core or to the nearby background core. Removes SAM speckle teeth along low-contrast
+    edges (pale skin on a white desk). Pixels where subject and background look alike, or the vote is
+    close, keep their original label, so dark-on-dark edges are left alone. With `material_lab` (the colour
+    the user painted) only edges whose nearby subject is that material are touched, so a white device
+    bezel next to a skin stroke is never re-labelled as white desk."""
+    m = (mask > 0).astype(np.uint8)
+    din = cv2.distanceTransform(m, cv2.DIST_L2, 5)
+    dout = cv2.distanceTransform(1 - m, cv2.DIST_L2, 5)
+    ring = (((din <= band) & (m > 0)) | ((dout <= band) & (m == 0))) & (zone > 0)
+    if not ring.any():
+        return m
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    sigma = 2.0 * band
+
+    def _local_mean(weight: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        den = cv2.GaussianBlur(weight, (0, 0), sigma) + 1e-6
+        return np.dstack([cv2.GaussianBlur(lab[..., c] * weight, (0, 0), sigma) / den for c in range(3)]), den
+
+    mean_fg, w_fg = _local_mean(((din > band) & (din <= 3 * band)).astype(np.float32))
+    mean_bg, w_bg = _local_mean(((dout > band) & (dout <= 3 * band)).astype(np.float32))
+    wl = np.array([0.65, 1.15, 1.15], np.float32)
+    d_fg = np.linalg.norm((lab - mean_fg) * wl, axis=2)
+    d_bg = np.linalg.norm((lab - mean_bg) * wl, axis=2)
+    contrast = np.linalg.norm((mean_fg - mean_bg) * wl, axis=2)
+    decide = ring & (w_fg > 0.02) & (w_bg > 0.02) & (contrast >= min_contrast) & (np.abs(d_fg - d_bg) >= margin)
+    if material_lab is not None:
+        decide &= np.linalg.norm((mean_fg - np.asarray(material_lab, np.float32)) * wl, axis=2) <= material_tol
+    out = m.copy()
+    out[decide] = (d_fg[decide] < d_bg[decide]).astype(np.uint8)
+    smooth = cv2.dilate(decide.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0  # de-speckle only what was re-decided
+    out[smooth] = (cv2.medianBlur(out * 255, 5) // 255)[smooth]
+    out[~ring] = m[~ring]
+    n, labels, _, _ = cv2.connectedComponentsWithStats(out, connectivity=8)
+    if n > 2:  # drop islands the snap may have split off from the subject
+        keep = np.zeros(n, bool)
+        keep[np.unique(labels[(m > 0) & (din > band)])] = True
+        keep[0] = False
+        out = keep[labels].astype(np.uint8)
+    return out
+
+
 _PINHOLE_SAME_AS_RIM_LAB = 10.0
 
 
@@ -939,9 +984,20 @@ def smart_roto_brush_refine(
                 del predictor
                 clear_vram()
 
-    # Close speckle pinholes in the result too, so a keyframe that already has them heals on the next stroke.
+    # Clean SAM speckle in the result: snap the edited edge to the real colour edge, then close
+    # pinholes, so a keyframe that already has teeth or holes heals on the next stroke.
     if has_fg or valid_box is not None:
-        new_mask = _fill_mask_holes(new_mask, bgr=cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR))
+        bgr_full = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
+        band = max(8, round(0.008 * float(np.hypot(h, w))))
+        touched = ((new_mask != old_bin) | (fg_u8 > 0) | (bg_u8 > 0)).astype(np.uint8)
+        zone = cv2.dilate(touched, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (24 * band + 1, 24 * band + 1)))
+        material = None
+        if has_fg:
+            stroke_lab = cv2.cvtColor(bgr_full, cv2.COLOR_BGR2LAB)[fg_u8 > 0].astype(np.float32)
+            material = np.median(stroke_lab, axis=0)
+        new_mask = _snap_edge_to_local_colour(new_mask, bgr_full, zone, band, material_lab=material)
+        new_mask[fg_u8 > 0] = 1
+        new_mask = _fill_mask_holes(new_mask, bgr=bgr_full)
         if has_bg:
             new_mask[bg_u8 > 0] = 0
 
