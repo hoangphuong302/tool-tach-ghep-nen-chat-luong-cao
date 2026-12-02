@@ -696,3 +696,46 @@ def test_stationary_camera_lock_and_prompt_regeneration_variations(tmp_path: Pat
     assert j2["reused_profile"] is True
     assert j2["variation_seed"] == 1
     assert j2["clean_plate_prompt"] != j1["clean_plate_prompt"]
+
+
+def test_audit_never_erases_tracked_wrist_that_birefnet_ignores_but_still_trims_outside_leak(tmp_path: Path) -> None:
+    """Regression (02/12/2026): BiRefNet kept only the device, QA erased the tracked wrist as 'excess'
+    (4.9% of the tracked hand, just under the old 5% guard) and propagated the hole as a keyframe."""
+    n_frames, h, w = 20, 220, 160
+    frame_paths, matte_paths, trk_paths = [], [], []
+    for d in ("f", "m", "t"):
+        (tmp_path / d).mkdir()
+    for t in range(n_frames):
+        bgr = np.full((h, w, 3), (240, 240, 240), dtype=np.uint8)
+        hand = np.zeros((h, w), dtype=np.uint8)
+        hand[20:170, 15:145] = 255          # device + fingers
+        hand[170:200, 65:95] = 255          # wrist (4.4% of the hand, under the old 5% guard)
+        bgr[hand > 0] = (150, 170, 215)
+        bgr[30:120, 30:130] = (90, 30, 20)  # dark device face
+        fp, mp, tp = tmp_path / "f" / f"{t:05d}.png", tmp_path / "m" / f"{t:05d}.png", tmp_path / "t" / f"{t:05d}.png"
+        cv2.imwrite(str(fp), bgr)
+        cv2.imwrite(str(tp), hand)
+        matte = hand.copy()
+        if t == 10:
+            matte[178:210, 108:150] = 255   # a real leak, outside the tracked mask
+        cv2.imwrite(str(mp), matte)
+        frame_paths.append(fp); matte_paths.append(mp); trk_paths.append(tp)
+
+    def _device_only(bgr: np.ndarray) -> np.ndarray:
+        ref = np.zeros((h, w), dtype=np.float32)
+        ref[20:170, 15:145] = 1.0
+        return ref
+
+    reprop = []
+    audit_and_heal_video_mattes(
+        frame_paths, matte_paths, is_alpha_stream=True, sample_ratio=0.25, min_samples=n_frames,
+        max_samples=n_frames, use_birefnet_crosscheck=False, crosscheck_fn=_device_only,
+        heal_repropagate_cb=lambda kfs: reprop.append(dict(kfs)), tracked_mask_paths=trk_paths,
+    )
+    for t in range(n_frames):
+        a = cv2.imread(str(matte_paths[t]), cv2.IMREAD_GRAYSCALE)
+        assert float(np.mean(a[172:198, 68:92] >= 200)) > 0.98, f"wrist erased on frame {t}"
+    for kfs in reprop:
+        for t, k in kfs.items():
+            assert float(np.mean(k[172:198, 68:92] > 0)) > 0.98, f"healed keyframe {t} drops the wrist"
+    assert float(np.mean(cv2.imread(str(matte_paths[10]), cv2.IMREAD_GRAYSCALE)[182:206, 112:146] < 40)) > 0.9

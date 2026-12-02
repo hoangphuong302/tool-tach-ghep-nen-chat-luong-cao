@@ -560,16 +560,18 @@ def audit_and_heal_video_mattes(
                                 rejected_notes.append({"frame_idx": int(t), "reason": "excess_touches_frame_edge", "px": area_e})
                                 continue
                             excess_mask[le == cid] = 1
-                    # Never erase more than ~5% of the existing tracked foreground (BiRefNet may simply miss a part).
+                    # Never erase what the tracker covers: there the tracked mask and the video matte both
+                    # say foreground and only BiRefNet disagrees (it often keeps just the most salient object,
+                    # e.g. the device, and drops the wrist running off-frame). 2 votes to 1 keeps it; real
+                    # leaks outside the tracked mask are already removed by cap_alpha_to_tracked_mask.
                     if tracked_mask_paths is not None and t < len(tracked_mask_paths) and np.any(excess_mask > 0):
                         trk = cv2.imread(str(tracked_mask_paths[t]), cv2.IMREAD_GRAYSCALE)
                         if trk is not None and trk.shape[:2] == (h, w):
                             trk_fg = trk >= 128
-                            trk_area = max(1, int(np.sum(trk_fg)))
-                            lost_px = int(np.sum(trk_fg & (excess_mask > 0)))
-                            if lost_px > 0.05 * trk_area:
-                                rejected_notes.append({"frame_idx": int(t), "reason": "excess_removes_>5pct_of_tracked_fg", "px": lost_px})
-                                excess_mask[:] = 0
+                            kept_px = int(np.sum(trk_fg & (excess_mask > 0)))
+                            if kept_px:
+                                rejected_notes.append({"frame_idx": int(t), "reason": "excess_inside_tracked_fg_kept", "px": kept_px})
+                                excess_mask[trk_fg] = 0
 
             repaired_total = ((bezel_mask > 0) | (missing_mask > 0)).astype(np.uint8)
             miss_px = int(np.sum(repaired_total > 0))
